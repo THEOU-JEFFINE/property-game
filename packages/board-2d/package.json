@@ -1,0 +1,14 @@
+{
+  "name": "@game/board-2d",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "DOM/SVG board renderer (Stage 4)",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {"@game/board-contract":"workspace:*","@game/presentation":"workspace:*","@game/ui":"workspace:*"},
+  "devDependencies": { "@game/config": "workspace:*" }
+}

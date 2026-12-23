@@ -1,0 +1,39 @@
+# Production game server. Deploy from the repo root:
+#   fly deploy --config apps/server/fly.toml --dockerfile apps/server/Dockerfile
+app = "property-game-rt"          # rename once the working title is chosen
+primary_region = "iad"            # D3: players worldwide → one central region (US East)
+kill_signal = "SIGTERM"
+kill_timeout = 30
+
+[env]
+  DATA_DIR = "/data"
+  PORT = "8080"
+  LOG_LEVEL = "info"
+  LITESTREAM_S3_ENDPOINT = "https://fly.storage.tigris.dev"
+  LITESTREAM_S3_REGION = "auto"
+  # Required, or the server refuses to start: ALLOWED_ORIGINS (e.g. https://your-domain)
+  #   staging can use ALLOWED_ORIGIN_PATTERN instead (matched as a whole string).
+  # Set with `fly secrets set`: SENTRY_DSN, LITESTREAM_REPLICA_URL (s3://<bucket>/game),
+  #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+
+[[mounts]]
+  source = "data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"      # autostop would cut every open game socket
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "15s"
+    timeout = "2s"
+    grace_period = "15s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

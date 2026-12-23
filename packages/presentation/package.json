@@ -1,0 +1,14 @@
+{
+  "name": "@game/presentation",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Event to animation queue (Stage 4)",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {"@game/engine":"workspace:*","@game/board-contract":"workspace:*"},
+  "devDependencies": { "@game/config": "workspace:*" }
+}

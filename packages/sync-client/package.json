@@ -1,0 +1,14 @@
+{
+  "name": "@game/sync-client",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "GameTransport + Colyseus/Local/Replay transports",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {"@game/protocol":"workspace:*","@game/engine":"workspace:*","@colyseus/sdk":"0.18.10"},
+  "devDependencies": { "@game/config": "workspace:*" }
+}

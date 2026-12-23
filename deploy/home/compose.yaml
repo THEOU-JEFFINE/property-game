@@ -1,0 +1,45 @@
+# Game server on a home machine, reachable only through Cloudflare Tunnel (no open ports).
+# Setup: see README.md in this folder.
+# .env        → values compose itself needs (SERVER_IMAGE, TUNNEL_TOKEN)
+# server.env  → settings passed into the game server
+name: property-game
+
+services:
+  game-server:
+    image: ${SERVER_IMAGE:?set SERVER_IMAGE in .env}
+    restart: unless-stopped
+    env_file: server.env # app settings only; TUNNEL_TOKEN stays out of this container
+    environment:
+      NODE_ENV: production
+      DATA_DIR: /data
+      PORT: "8080"
+      # Every request arrives through the tunnel, so Cloudflare's header is the real player IP.
+      CLIENT_IP_HEADER: cf-connecting-ip
+    volumes:
+      - game-data:/data
+    stop_grace_period: 35s # Litestream + server shut down cleanly on SIGTERM
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    networks: [internal]
+    # No `ports:` on purpose. Nothing on the home network or internet can reach it directly.
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env}
+    depends_on:
+      game-server:
+        condition: service_healthy
+    networks: [internal]
+
+volumes:
+  game-data:
+
+networks:
+  internal:

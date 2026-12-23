@@ -1,0 +1,14 @@
+{
+  "name": "@game/replay-check",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Re-fold journals and compare hashes (Stage 1+)",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {"@game/engine":"workspace:*"},
+  "devDependencies": { "@game/config": "workspace:*" }
+}

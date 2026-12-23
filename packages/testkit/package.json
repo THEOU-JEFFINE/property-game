@@ -1,0 +1,14 @@
+{
+  "name": "@game/testkit",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Fake clock, N-client harness, fixtures",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {"@game/protocol":"workspace:*","@colyseus/sdk":"0.18.10"},
+  "devDependencies": { "@game/config": "workspace:*" }
+}

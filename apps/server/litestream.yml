@@ -1,0 +1,14 @@
+# Litestream 0.5 config (spike h, docs/adr/0001-stage-0-spikes.md).
+# Run as the container entrypoint: litestream replicate -exec "node dist/main.js".
+#
+# Tigris (Fly's S3):  LITESTREAM_REPLICA_URL=s3://<bucket>/game
+#                     LITESTREAM_S3_ENDPOINT=https://fly.storage.tigris.dev   LITESTREAM_S3_REGION=auto
+#                     AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+# Local test:         LITESTREAM_REPLICA_URL=file:///replica/game  (endpoint/region unset)
+# Litestream 0.5 does not read AWS_ENDPOINT_URL_S3, so the endpoint is passed here explicitly.
+dbs:
+  - path: ${DATA_DIR}/game.db
+    replica:
+      url: ${LITESTREAM_REPLICA_URL}
+      endpoint: ${LITESTREAM_S3_ENDPOINT}
+      region: ${LITESTREAM_S3_REGION}

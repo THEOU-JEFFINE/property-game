@@ -1,0 +1,25 @@
+{
+  "name": "@game/web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --port 3000",
+    "build": "next build",
+    "start": "next start --port 3000",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@game/protocol": "workspace:*",
+    "@game/sync-client": "workspace:*",
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@game/config": "workspace:*",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0"
+  }
+}

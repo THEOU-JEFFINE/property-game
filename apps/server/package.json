@@ -1,0 +1,35 @@
+{
+  "name": "@game/server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "build": "node build.mjs",
+    "start": "node dist/main.js",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@colyseus/core": "0.18.30",
+    "@colyseus/ws-transport": "0.18.5",
+    "@game/db": "workspace:*",
+    "@game/engine": "workspace:*",
+    "@game/protocol": "workspace:*",
+    "@sentry/node": "11.29.0",
+    "better-sqlite3": "13.2.0",
+    "drizzle-orm": "0.45.4",
+    "pino": "10.4.0",
+    "express": "5.3.0"
+  },
+  "devDependencies": {
+    "@colyseus/sdk": "0.18.10",
+    "@game/config": "workspace:*",
+    "@game/testkit": "workspace:*",
+    "@types/better-sqlite3": "9.6.0",
+    "esbuild": "0.28.2",
+    "tsx": "4.23.16",
+    "@types/express": "5.0.6",
+    "@game/sync-client": "workspace:*"
+  }
+}

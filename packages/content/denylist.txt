@@ -1,0 +1,45 @@
+# Terms from existing commercial property-trading games that this project must never use
+# in code, UI, content, docs or assets (plan §12). One term or phrase per line,
+# matched case-insensitively on word boundaries. This file is the only place they may appear.
+monopoly
+hasbro
+parker brothers
+pennybags
+community chest
+chance card
+get out of jail free
+free parking
+speed die
+boardwalk
+park place
+marvin gardens
+ventnor avenue
+mediterranean avenue
+baltic avenue
+oriental avenue
+vermont avenue
+connecticut avenue
+st. charles place
+states avenue
+virginia avenue
+st. james place
+tennessee avenue
+new york avenue
+kentucky avenue
+indiana avenue
+illinois avenue
+atlantic avenue
+pacific avenue
+north carolina avenue
+pennsylvania avenue
+reading railroad
+pennsylvania railroad
+b&o railroad
+short line
+electric company
+water works
+luxury tax
+mayfair
+old kent road
+whitechapel road
+the angel islington

@@ -1,0 +1,14 @@
+{
+  "name": "@game/board-3d",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "R3F board renderer (Stage 7, empty shell)",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {"@game/board-contract":"workspace:*","@game/presentation":"workspace:*"},
+  "devDependencies": { "@game/config": "workspace:*" }
+}
