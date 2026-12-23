@@ -7,6 +7,9 @@ PORT=${2:-18080}
 ORIGIN=-e\ ALLOWED_ORIGINS=http://localhost
 WORK=$(mktemp -d)
 mkdir -p "$WORK/data" "$WORK/replica"
+# The container writes as its unprivileged `node` user. On Linux a bind mount keeps the host owner,
+# so let it write the local test replica (production replicates to R2/S3 instead).
+chmod 777 "$WORK/replica"
 cleanup() { docker rm -f gs-smoke >/dev/null 2>&1 || true; rm -rf "$WORK" 2>/dev/null || true; }
 trap cleanup EXIT
 
