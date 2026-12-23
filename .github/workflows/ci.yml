@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * *" # nightly: the 10k-game sim joins this from Stage 3
+
+concurrency:
+  # Only PR runs cancel each other; pushes to main and nightly runs never cancel a deploy.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check:denylist
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm e2e
+        env:
+          CI: "true"
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: playwright-report
+          retention-days: 7
+
+  secrets-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  docker:
+    # Builds the production image and checks it boots (Linux native modules, Litestream binary).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - run: docker build -f apps/server/Dockerfile -t game-server:ci .
+      # Boot, /healthz, Litestream replicate + clean SIGTERM, restore onto an empty volume.
+      - run: apps/server/scripts/docker-smoke.sh game-server:ci 8080
+
+  publish:
+    # Pushes the server image to GHCR on main. The home server pulls it (deploy/home/update.sh).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [check, secrets-scan, docker]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: publish-server
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}-server # lower-cased by the action
+          tags: |
+            type=raw,value=main
+            type=sha,format=short
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: apps/server/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  deploy-web:
+    # The web app deploys right away; the home server picks up the new image within minutes,
+    # once nobody is playing. Server and client accept protocol N and N-1 (plan §10), so a
+    # breaking protocol change ships in two releases.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [publish]
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      VERCEL_DEPLOY_HOOK: ${{ secrets.VERCEL_DEPLOY_HOOK }}
+    steps:
+      - if: env.VERCEL_DEPLOY_HOOK != ''
+        run: curl -fsS -X POST "$VERCEL_DEPLOY_HOOK"
+      - if: env.VERCEL_DEPLOY_HOOK == ''
+        run: echo "::notice::Web deploy skipped (no VERCEL_DEPLOY_HOOK secret)."
+
+  deploy-fly:
+    # Optional fallback host. Runs only if a FLY_API_TOKEN secret exists.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [check, secrets-scan, docker]
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: deploy-fly
+      cancel-in-progress: false
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - if: env.FLY_API_TOKEN != ''
+        uses: superfly/flyctl-actions/setup-flyctl@1.6
+      - if: env.FLY_API_TOKEN != ''
+        run: flyctl deploy --remote-only --config apps/server/fly.toml --dockerfile apps/server/Dockerfile
