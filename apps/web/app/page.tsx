@@ -1,11 +1,11 @@
-import { EchoDemo } from "./EchoDemo";
+import { GameDemo } from "./GameDemo";
 
 export default function Home() {
   return (
     <main>
       <h1>Property game</h1>
-      <p>Stage 0: sync check. Create a room, open this page in another tab, join with the code, and send messages.</p>
-      <EchoDemo />
+      <p>Stage 1: sync core with a toy game. Create a room, join it with the code from another browser, then roll and end turns.</p>
+      <GameDemo />
     </main>
   );
 }

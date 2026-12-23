@@ -59,6 +59,7 @@ sudo mkdir -p /opt/property-game && sudo chown $USER /opt/property-game && cd /o
 # copy compose.yaml, update.sh, .env.example and server.env.example from this folder, then:
 cp .env.example .env && cp server.env.example server.env
 chmod 600 .env server.env && nano .env && nano server.env  # fill in every value
+openssl rand -base64 32                                  # paste as GAME_SECRET_KEY in server.env; keep a copy
 docker compose up -d
 docker compose ps                                        # both services "Up", game-server "healthy"
 curl https://rt.<your-domain>/healthz                    # {"ok":true,...}

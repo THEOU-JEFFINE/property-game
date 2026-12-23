@@ -17,7 +17,7 @@ const allowed = {
   "packages/sync-client": ["@game/protocol", "@game/engine"],
   "packages/ui": [],
   "packages/db": [],
-  "packages/testkit": ["@game/protocol", "@game/engine"],
+  "packages/testkit": ["@game/protocol", "@game/engine", "@game/sync-client"],
   "apps/server": ["@game/engine", "@game/protocol", "@game/content", "@game/db", "@game/testkit"],
   "apps/web": [
     "@game/protocol", "@game/sync-client", "@game/engine", "@game/content", "@game/ui",

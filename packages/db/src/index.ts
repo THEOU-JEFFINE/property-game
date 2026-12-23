@@ -4,6 +4,17 @@ import { migrate } from "drizzle-orm/better-sqlite3/migrator";
 import * as schema from "./schema";
 
 export { schema };
+export { ROOM_STATUSES } from "./schema";
+export type {
+  JournalRow,
+  NewJournalRow,
+  NewRoomRow,
+  NewSeatRow,
+  RejectedCmdRow,
+  RoomRow,
+  SeatRow,
+  SnapshotRow,
+} from "./schema";
 export type Db = ReturnType<typeof openDb>["db"];
 
 /**

@@ -102,6 +102,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@game/engine':
+        specifier: workspace:*
+        version: link:../../packages/engine
       '@game/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
@@ -267,9 +270,15 @@ importers:
       '@colyseus/sdk':
         specifier: 0.18.10
         version: 0.18.10(@colyseus/core@0.18.30)(typescript@6.0.3)(zod@4.6.7)
+      '@game/engine':
+        specifier: workspace:*
+        version: link:../engine
       '@game/protocol':
         specifier: workspace:*
         version: link:../protocol
+      '@game/sync-client':
+        specifier: workspace:*
+        version: link:../sync-client
     devDependencies:
       '@game/config':
         specifier: workspace:*

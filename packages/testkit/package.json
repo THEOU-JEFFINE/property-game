@@ -3,12 +3,21 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Fake clock, N-client harness, fixtures",
-  "exports": { ".": "./src/index.ts" },
+  "description": "Bots, raw test players and harness helpers on top of @game/sync-client",
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run --passWithNoTests"
   },
-  "dependencies": {"@game/protocol":"workspace:*","@colyseus/sdk":"0.18.10"},
-  "devDependencies": { "@game/config": "workspace:*" }
+  "dependencies": {
+    "@game/protocol": "workspace:*",
+    "@game/engine": "workspace:*",
+    "@game/sync-client": "workspace:*",
+    "@colyseus/sdk": "0.18.10"
+  },
+  "devDependencies": {
+    "@game/config": "workspace:*"
+  }
 }

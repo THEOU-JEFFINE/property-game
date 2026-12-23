@@ -13,8 +13,9 @@ kill_timeout = 30
   LITESTREAM_S3_REGION = "auto"
   # Required, or the server refuses to start: ALLOWED_ORIGINS (e.g. https://your-domain)
   #   staging can use ALLOWED_ORIGIN_PATTERN instead (matched as a whole string).
-  # Set with `fly secrets set`: SENTRY_DSN, LITESTREAM_REPLICA_URL (s3://<bucket>/game),
-  #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+  # Set with `fly secrets set`: GAME_SECRET_KEY (required; `openssl rand -base64 32`, keep a copy:
+  #   without it the journal's sealed secrets and old backups cannot be opened), SENTRY_DSN,
+  #   LITESTREAM_REPLICA_URL (s3://<bucket>/game), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
 
 [[mounts]]
   source = "data"

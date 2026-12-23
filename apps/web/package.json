@@ -11,6 +11,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@game/engine": "workspace:*",
     "@game/protocol": "workspace:*",
     "@game/sync-client": "workspace:*",
     "next": "16.5.3",

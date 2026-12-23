@@ -1,0 +1,1168 @@
+// Framework-free room (docs/stage1-design.md §6-11). No Colyseus import.
+// Every entry point except ping goes through one synchronous FIFO queue, so commands,
+// timers, presence changes and REST seat claims never interleave.
+import type { NewJournalRow, NewSeatRow } from "@game/db";
+import {
+  DEFAULT_CONFIG,
+  ENGINE_VERSION,
+  decide,
+  fold,
+  initialSecret,
+  initialState,
+  isHashCheckpoint,
+  nextTimer,
+  projectFor,
+  redactFor,
+  stateHash,
+  type Command,
+  type DecideInput,
+  type GameEvent,
+  type GameState,
+  type RuleError,
+  type ServerSecret,
+  type SystemCommand,
+  type ToyConfig,
+  type Viewer,
+} from "@game/engine";
+import {
+  Close,
+  CmdMsg,
+  Hello,
+  HelloVersionProbe,
+  Limits,
+  MAX_MESSAGE_BYTES,
+  Msg,
+  PingMsg,
+  PROTOCOL_VERSION,
+  SeatToken,
+  SyncMsg,
+  TRANSIENT_ERRORS,
+  isSupportedProtocol,
+  type AckMsg,
+  type Cause,
+  type ErrorCode,
+  type EvBatch,
+  type EvMsg,
+  type RoomStatus,
+  type Welcome,
+  type You,
+} from "@game/protocol";
+import { randomUUID } from "node:crypto";
+import { newSeed, seedCommitment } from "../crypto/hmacRng";
+import { hashToken, matchTokenHash, newSeatToken } from "../crypto/tokens";
+import type { Conn, Log, MonotonicClock, Persistence, RngFactory, RuntimeHooks, Scheduler, SecretBox, TicketSigner, TimerHandle } from "./ports";
+
+export interface RuntimeLimits {
+  helloTimeoutMs: number;
+  ringSize: number;
+  snapshotThreshold: number;
+  snapshotEvery: number;
+  snapshotsKept: number;
+  syncMinIntervalMs: number;
+  cmdRatePerSec: number;
+  cmdBurst: number;
+  dedupeLru: number;
+  rebaseGraceMs: number;
+  disconnectGraceMs: number;
+  restoreGraceMs: number;
+  noHumansSuspendMs: number;
+  maxSpectators: number;
+  ticketTtlMs: number;
+  /** Backoff for re-running system duties after a failed commit: first delay, doubling to the cap. */
+  retryMinMs: number;
+  retryMaxMs: number;
+  /** While a turn timer runs, rooms.updated_at is refreshed this often so a crash's downtime can be measured. */
+  heartbeatMs: number;
+  /** Per-seat bucket for commands that end up stored as rejections (each one is an fsynced insert). */
+  rejectRatePerSec: number;
+  rejectBurst: number;
+  /** Stored rejections kept per seat; older ones are pruned. */
+  rejectedKeptPerSeat: number;
+}
+
+export const DEFAULT_LIMITS: RuntimeLimits = {
+  helloTimeoutMs: Limits.HELLO_TIMEOUT_MS,
+  ringSize: Limits.RING_SIZE,
+  snapshotThreshold: Limits.SNAPSHOT_THRESHOLD,
+  snapshotEvery: Limits.SNAPSHOT_EVERY,
+  snapshotsKept: Limits.SNAPSHOTS_KEPT,
+  syncMinIntervalMs: Limits.SYNC_MIN_INTERVAL_MS,
+  cmdRatePerSec: Limits.CMD_RATE_PER_SEC,
+  cmdBurst: Limits.CMD_BURST,
+  dedupeLru: Limits.DEDUPE_LRU,
+  rebaseGraceMs: Limits.REBASE_GRACE_MS,
+  disconnectGraceMs: Limits.DISCONNECT_GRACE_MS,
+  restoreGraceMs: Limits.RESTORE_GRACE_MS,
+  noHumansSuspendMs: Limits.NO_HUMANS_SUSPEND_MS,
+  maxSpectators: Limits.MAX_SPECTATORS,
+  ticketTtlMs: 24 * 60 * 60_000,
+  retryMinMs: 1_000,
+  retryMaxMs: 30_000,
+  heartbeatMs: 5_000,
+  rejectRatePerSec: 2,
+  rejectBurst: 20,
+  rejectedKeptPerSeat: 256,
+};
+
+export interface RuntimeDeps {
+  persistence: Persistence;
+  clock: MonotonicClock;
+  scheduler: Scheduler;
+  secretBox: SecretBox;
+  rngFactory: RngFactory;
+  tickets: TicketSigner;
+  log: Log;
+  hooks?: RuntimeHooks;
+  limits?: Partial<RuntimeLimits>;
+}
+
+export interface CreateParams {
+  gameId: string;
+  code: string;
+  hostName: string;
+  config?: Partial<Omit<ToyConfig, "gameId">>;
+  /** Client claim key for seat 0 (see ClaimKey). */
+  claimKey?: string;
+}
+
+/** REST maps these to 409 / 503. */
+export class ClaimSeatError extends Error {
+  constructor(readonly code: "GAME_STARTED" | "ROOM_FULL" | "RETRY_LATER" | "BAD_REQUEST") {
+    super(code);
+    this.name = "ClaimSeatError";
+  }
+}
+
+/** Sealed into journal rows and snapshots. */
+interface Envelope {
+  v: 1;
+  rng: { seed: string; counter: number };
+  engine: ServerSecret;
+}
+
+interface RingEntry {
+  seq: number;
+  events: GameEvent[];
+  cause?: Cause;
+}
+
+type Binding = { kind: "player"; seat: number; clientId: string } | { kind: "spectator" };
+
+interface ConnInfo {
+  conn: Conn;
+  bound: Binding | null;
+  helloTimer: TimerHandle | null;
+  sync: { lastServedAt: number; queuedFrom: number | null; timer: TimerHandle | null };
+}
+
+/** The tab that holds a seat. Kept after a drop or leave so a later tab can supersede it. */
+interface SeatHolder {
+  connId: string;
+  clientId: string;
+  conn: Conn | null;
+  live: boolean;
+}
+
+type DedupeHit = { ok: true; seq: number } | { ok: false; error: { code: ErrorCode; msg: string } };
+
+type Outcome =
+  | { kind: "rejected"; error: RuleError }
+  | { kind: "noop" }
+  | { kind: "failed" }
+  | { kind: "committed"; entry: RingEntry };
+
+const MAX_SUPERSEDED = 16;
+
+function approxSize(raw: unknown): number {
+  try {
+    return JSON.stringify(raw)?.length ?? 0;
+  } catch {
+    return Infinity;
+  }
+}
+
+export class RoomRuntime {
+  readonly gameId: string;
+  readonly code: string;
+  private readonly L: RuntimeLimits;
+  private readonly log: Log;
+
+  private state: GameState;
+  private envelope: Envelope;
+  private head = 0;
+  private ring: RingEntry[] = [];
+  private roomStatus: RoomStatus;
+
+  private anchorWall: number;
+  private anchorMono: number;
+
+  private seatHashes = new Map<number, Buffer>();
+  private conns = new Map<string, ConnInfo>();
+  private holders = new Map<number, SeatHolder>();
+  private superseded = new Map<number, Set<string>>();
+  private buckets = new Map<number, { tokens: number; at: number }>();
+  private rejectBuckets = new Map<number, { tokens: number; at: number }>();
+  private dedupe = new Map<number, Map<string, DedupeHit>>();
+
+  private engineTimer: TimerHandle | null = null;
+  private graceTimers = new Map<number, TimerHandle>();
+  private noHumansTimer: TimerHandle | null = null;
+  private heartbeatTimer: TimerHandle | null = null;
+  private lastSnapshotSeq = 0;
+  private seedCommitment: string | null = null;
+
+  // A failed system command is not retried on its own: reconcile() re-derives every duty.
+  private retryTimer: TimerHandle | null = null;
+  private retryDelayMs: number;
+  /** Set at restore until the RebaseTimers row is written. The engine timer stays off until then. */
+  private pendingRebase: number | null = null;
+  /** The no-humans timer fired and Suspend is not written yet. */
+  private suspendDue = false;
+
+  private queue: Array<() => void> = [];
+  private running = false;
+  private draining = false;
+  private disposed = false;
+
+  private constructor(
+    private readonly deps: RuntimeDeps,
+    init: { gameId: string; code: string; state: GameState; envelope: Envelope; status: RoomStatus; anchorWall: number },
+  ) {
+    this.gameId = init.gameId;
+    this.code = init.code;
+    this.L = { ...DEFAULT_LIMITS, ...deps.limits };
+    this.log = deps.log;
+    this.state = init.state;
+    this.envelope = init.envelope;
+    this.roomStatus = init.status;
+    this.anchorWall = init.anchorWall;
+    this.anchorMono = deps.clock.mono();
+    this.retryDelayMs = this.L.retryMinMs;
+  }
+
+  // ---------- create and restore ----------
+
+  /** Writes rooms, seat 0 and journal seq 1 in one transaction. Throws CodeTakenError on a code clash. */
+  static create(deps: RuntimeDeps, p: CreateParams): { runtime: RoomRuntime; seatToken: string } {
+    const config: ToyConfig = { ...DEFAULT_CONFIG, ...p.config, gameId: p.gameId };
+    const start = initialState(config);
+    const seed = newSeed();
+    const env0: Envelope = { v: 1, rng: { seed, counter: 0 }, engine: initialSecret() };
+    const now = Math.floor(deps.clock.wall());
+    const rng = deps.rngFactory(seed, 0);
+    const cmd: SystemCommand = { type: "AddPlayer", name: p.hostName };
+    const r = decide(start, env0.engine, { actor: "system", cmd }, { now, rng });
+    if (!r.ok) throw new Error(`create failed: ${r.error.code}`);
+    const env: Envelope = { v: 1, rng: { seed, counter: rng.counter }, engine: r.secret };
+    const seatToken = newSeatToken();
+    const commitment = seedCommitment(seed);
+    deps.persistence.createRoom(
+      {
+        gameId: p.gameId,
+        code: p.code,
+        status: "lobby",
+        hostSeat: 0,
+        engineVersion: ENGINE_VERSION,
+        protocolVersion: PROTOCOL_VERSION,
+        configJson: JSON.stringify(config),
+        seedCommitment: commitment,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        gameId: p.gameId,
+        seat: 0,
+        playerId: randomUUID(),
+        displayName: p.hostName,
+        tokenHash: hashToken(seatToken),
+        kind: "human",
+        createdAt: now,
+        ...(p.claimKey ? { claimHash: hashToken(p.claimKey) } : {}),
+      },
+      {
+        gameId: p.gameId,
+        seq: 1,
+        cmdId: null,
+        actor: "system",
+        cmdJson: JSON.stringify(cmd),
+        eventsJson: JSON.stringify(r.events),
+        secretDeltaEnc: deps.secretBox.seal(JSON.stringify(env), `${p.gameId}:1`),
+        createdAt: now,
+      },
+    );
+    const rt = new RoomRuntime(deps, { gameId: p.gameId, code: p.code, state: fold(start, r.events), envelope: env, status: "lobby", anchorWall: now });
+    rt.head = 1;
+    rt.seedCommitment = commitment;
+    rt.pushRing({ seq: 1, events: r.events });
+    rt.seatHashes.set(0, hashToken(seatToken));
+    rt.startNoHumansTimer();
+    rt.rearm();
+    return { runtime: rt, seatToken };
+  }
+
+  /** Latest usable snapshot plus a fold over later journal rows. decide is never called. */
+  static restore(deps: RuntimeDeps, gameId: string): RoomRuntime {
+    const { persistence: db, secretBox, log } = deps;
+    const L = { ...DEFAULT_LIMITS, ...deps.limits };
+    const room = db.getRoom(gameId);
+    if (!room) throw new Error(`no room ${gameId}`);
+    const config = JSON.parse(room.configJson) as ToyConfig;
+
+    let state = initialState(config);
+    let envelope: Envelope | null = null;
+    let head = 0;
+    let lastActivity = room.updatedAt;
+    let snapSeq = 0;
+    const snap = db.latestSnapshot(gameId);
+    if (snap) {
+      try {
+        const s = JSON.parse(snap.stateJson) as GameState;
+        if (s.engineVersion !== ENGINE_VERSION) throw new Error(`snapshot engine ${s.engineVersion}`);
+        if (stateHash(projectFor(s, "spectator")) !== snap.publicHash) throw new Error("snapshot hash mismatch");
+        envelope = JSON.parse(secretBox.open(snap.secretEnc, `${gameId}:snap:${snap.seq}`)) as Envelope;
+        state = s;
+        head = snap.seq;
+        snapSeq = snap.seq;
+        lastActivity = Math.max(lastActivity, snap.createdAt);
+      } catch (err) {
+        log.error({ err, gameId, seq: snap.seq }, "snapshot unusable, replaying the whole journal");
+        state = initialState(config);
+        envelope = null;
+        head = 0;
+      }
+    }
+
+    const ring: RingEntry[] = [];
+    const PAGE = 1000;
+    for (;;) {
+      const rows = db.journalFrom(gameId, head + 1, PAGE);
+      for (const row of rows) {
+        if (row.seq !== head + 1) throw new Error(`journal gap in ${gameId}: expected ${head + 1}, got ${row.seq}`);
+        const events = JSON.parse(row.eventsJson) as GameEvent[];
+        state = fold(state, events);
+        if (row.secretDeltaEnc) envelope = JSON.parse(secretBox.open(row.secretDeltaEnc, `${gameId}:${row.seq}`)) as Envelope;
+        head = row.seq;
+        lastActivity = Math.max(lastActivity, row.createdAt);
+        ring.push(row.cmdId ? { seq: row.seq, events, cause: { cmdId: row.cmdId, by: Number(row.actor) } } : { seq: row.seq, events });
+        if (ring.length > L.ringSize) ring.shift();
+      }
+      if (rows.length < PAGE) break;
+    }
+    if (!envelope) throw new Error(`no secret envelope for ${gameId}`);
+
+    const rt = new RoomRuntime(deps, {
+      gameId,
+      code: room.code,
+      state,
+      envelope,
+      status: room.status,
+      anchorWall: Math.max(Math.floor(deps.clock.wall()), lastActivity),
+    });
+    rt.head = head;
+    rt.ring = ring;
+    rt.lastSnapshotSeq = snapSeq;
+    rt.seedCommitment = room.seedCommitment;
+    for (const s of db.seats(gameId)) rt.seatHashes.set(s.seat, Buffer.from(s.tokenHash));
+    for (const s of state.seats) if (s.connected) rt.startGrace(s.seat, L.restoreGraceMs);
+    // Downtime starts at the last durable write: a journal row, a snapshot or a heartbeat.
+    rt.pendingRebase = rt.roomNow() - lastActivity + L.rebaseGraceMs;
+    rt.enqueue(() => rt.applyRebase());
+    rt.startNoHumansTimer();
+    log.info({ gameId, code: room.code, seq: rt.head, fromSnapshot: snapSeq }, "room restored");
+    return rt;
+  }
+
+  // ---------- public API ----------
+
+  /** Socket joined: unbound until a valid hello. */
+  open(conn: Conn) {
+    this.enqueue(() => this.addConn(conn));
+  }
+
+  message(conn: Conn, type: string, raw: unknown) {
+    if (type === Msg.Ping) {
+      const p = PingMsg.safeParse(raw);
+      if (p.success && this.conns.has(conn.id)) conn.send(Msg.Pong, { t0: p.data.t0, serverNow: this.roomNow() });
+      return;
+    }
+    this.enqueue(() => this.onMessage(conn, type, raw));
+  }
+
+  /** Colyseus onDrop: the socket is gone but may come back with the same id. */
+  drop(conn: Conn) {
+    this.enqueue(() => this.removeConn(conn.id));
+  }
+
+  /** Colyseus onReconnect: unbound until it sends hello again. */
+  reconnect(conn: Conn) {
+    this.enqueue(() => {
+      const h = this.holderByConn(conn.id);
+      if (h) h.conn = conn;
+      this.addConn(conn);
+    });
+  }
+
+  /** Colyseus onLeave: gone for good. */
+  leave(conn: Conn) {
+    this.enqueue(() => {
+      this.removeConn(conn.id);
+      const h = this.holderByConn(conn.id);
+      if (h) h.conn = null;
+    });
+  }
+
+  /**
+   * With a claim key that already claimed a seat here, returns that seat with a new token
+   * (the response to the first claim was lost), whatever the phase.
+   */
+  claimSeat(nickname: string, claimKey?: string): Promise<{ seat: number; seatToken: string }> {
+    return this.run(() => {
+      if (this.draining || this.disposed) throw new ClaimSeatError("RETRY_LATER");
+      const claimHash = claimKey ? hashToken(claimKey) : null;
+      if (claimHash) {
+        const prev = this.deps.persistence.seatByClaim(claimHash);
+        if (prev && prev.gameId !== this.gameId) throw new ClaimSeatError("BAD_REQUEST");
+        if (prev) return { seat: prev.seat, seatToken: this.reissue(prev.seat) };
+      }
+      const seatToken = newSeatToken();
+      const tokenHash = hashToken(seatToken);
+      let seat = -1;
+      const out = this.execute({ actor: "system", cmd: { type: "AddPlayer", name: nickname } }, null, (events, now): NewSeatRow => {
+        const joined = events.find((e) => e.e === "PlayerJoined");
+        if (!joined || joined.e !== "PlayerJoined") throw new Error("AddPlayer without PlayerJoined");
+        seat = joined.seat;
+        return {
+          gameId: this.gameId,
+          seat,
+          playerId: randomUUID(),
+          displayName: nickname,
+          tokenHash,
+          kind: "human",
+          createdAt: now,
+          ...(claimHash ? { claimHash } : {}),
+        };
+      });
+      if (out.kind === "rejected") throw new ClaimSeatError(out.error.code === "ILLEGAL_PHASE" ? "GAME_STARTED" : "ROOM_FULL");
+      if (out.kind !== "committed") throw new Error("seat claim was not committed");
+      this.seatHashes.set(seat, tokenHash);
+      this.afterApply(out.entry);
+      return { seat, seatToken };
+    });
+  }
+
+  /** The seat that claim key took in this room (POST /rooms retried), with a new token. Null if none. */
+  reclaim(claimKey: string): Promise<{ seat: number; seatToken: string } | null> {
+    return this.run(() => {
+      if (this.draining || this.disposed) throw new ClaimSeatError("RETRY_LATER");
+      const prev = this.deps.persistence.seatByClaim(hashToken(claimKey));
+      if (!prev || prev.gameId !== this.gameId) return null;
+      return { seat: prev.seat, seatToken: this.reissue(prev.seat) };
+    });
+  }
+
+  /** New token for a seat. Sockets already bound stay bound; the old token stops working. */
+  private reissue(seat: number): string {
+    const seatToken = newSeatToken();
+    const tokenHash = hashToken(seatToken);
+    this.deps.persistence.rotateSeatToken(this.gameId, seat, tokenHash, this.roomNow());
+    this.seatHashes.set(seat, tokenHash);
+    return seatToken;
+  }
+
+  /** True when this socket holds (or held, before a drop) a seat. Only those get a reconnect hold. */
+  holdsSeat(connId: string): boolean {
+    return this.holderByConn(connId) !== undefined;
+  }
+
+  seatForToken(token: string): number | null {
+    if (!SeatToken.safeParse(token).success) return null;
+    const seats = [...this.seatHashes.keys()];
+    const i = matchTokenHash(
+      token,
+      seats.map((s) => this.seatHashes.get(s)!),
+    );
+    return i === -1 ? null : seats[i]!;
+  }
+
+  issueTicket(): string {
+    return this.deps.tickets.issue(this.gameId, this.deps.clock.wall() + this.L.ticketTtlMs);
+  }
+
+  /** SIGTERM: stop timers and commands, tell everyone, snapshot at the head. */
+  drain(etaSec = 30): Promise<void> {
+    return this.run(() => {
+      this.draining = true;
+      this.cancelEngineTimer();
+      this.cancelRetry();
+      for (const info of this.conns.values()) if (info.bound) info.conn.send(Msg.Notice, { kind: "restarting", etaSec });
+      this.writeSnapshot();
+    });
+  }
+
+  /**
+   * Stops every timer and snapshots the head. The runtime is dead afterwards. The snapshot
+   * is written even at an already snapshotted seq: its time marks when the room stopped.
+   */
+  dispose() {
+    if (this.disposed) return;
+    this.cancelEngineTimer();
+    this.cancelRetry();
+    for (const t of this.graceTimers.values()) this.deps.scheduler.cancel(t);
+    this.graceTimers.clear();
+    if (this.noHumansTimer) this.deps.scheduler.cancel(this.noHumansTimer);
+    this.noHumansTimer = null;
+    for (const info of this.conns.values()) this.clearConnTimers(info);
+    this.conns.clear();
+    this.writeSnapshot();
+    this.disposed = true;
+    this.queue = [];
+  }
+
+  get status(): RoomStatus {
+    return this.roomStatus;
+  }
+  get seq(): number {
+    return this.head;
+  }
+  get isDraining(): boolean {
+    return this.draining;
+  }
+  get isDisposed(): boolean {
+    return this.disposed;
+  }
+  spectatorCount(): number {
+    let n = 0;
+    for (const c of this.conns.values()) if (c.bound?.kind === "spectator") n++;
+    return n;
+  }
+  liveSeats(): number[] {
+    return [...this.holders.entries()].filter(([, h]) => h.live).map(([s]) => s);
+  }
+  /** Room clock (§9.1): anchored wall + monotonic elapsed. */
+  roomNow(): number {
+    return Math.floor(this.anchorWall + (this.deps.clock.mono() - this.anchorMono));
+  }
+
+  // test helpers
+  debugState(): { state: GameState; seq: number; secret: ServerSecret; rngCounter: number } {
+    return structuredClone({ state: this.state, seq: this.head, secret: this.envelope.engine, rngCounter: this.envelope.rng.counter });
+  }
+  viewerHash(viewer: Viewer): string {
+    return stateHash(projectFor(this.state, viewer));
+  }
+
+  // ---------- queue ----------
+
+  private enqueue(fn: () => void) {
+    if (this.disposed) return;
+    this.queue.push(fn);
+    if (this.running) return;
+    this.running = true;
+    try {
+      while (this.queue.length > 0) {
+        const next = this.queue.shift()!;
+        try {
+          next();
+        } catch (err) {
+          this.log.error({ err, gameId: this.gameId }, "room queue item failed");
+        }
+      }
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private run<T>(fn: () => T): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      if (this.disposed) return reject(new ClaimSeatError("RETRY_LATER"));
+      this.enqueue(() => {
+        try {
+          resolve(fn());
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+  }
+
+  // ---------- connections ----------
+
+  private addConn(conn: Conn) {
+    const old = this.conns.get(conn.id);
+    if (old) this.clearConnTimers(old);
+    const info: ConnInfo = { conn, bound: null, helloTimer: null, sync: { lastServedAt: -Infinity, queuedFrom: null, timer: null } };
+    info.helloTimer = this.deps.scheduler.at(this.deps.clock.mono() + this.L.helloTimeoutMs, () =>
+      this.enqueue(() => {
+        info.helloTimer = null;
+        if (this.conns.get(conn.id) === info && !info.bound) {
+          this.removeConn(conn.id);
+          conn.close(Close.HelloTimeout);
+        }
+      }),
+    );
+    this.conns.set(conn.id, info);
+  }
+
+  private removeConn(id: string) {
+    const info = this.conns.get(id);
+    if (!info) return;
+    this.clearConnTimers(info);
+    this.unbind(info);
+    this.conns.delete(id);
+  }
+
+  /** Closes a conn we no longer serve. Later drop/leave calls for it do nothing. */
+  private closeConn(info: ConnInfo, code: number) {
+    this.removeConn(info.conn.id);
+    info.conn.close(code);
+  }
+
+  private clearConnTimers(info: ConnInfo) {
+    if (info.helloTimer) this.deps.scheduler.cancel(info.helloTimer);
+    if (info.sync.timer) this.deps.scheduler.cancel(info.sync.timer);
+    info.helloTimer = null;
+    info.sync.timer = null;
+  }
+
+  private holderByConn(connId: string): SeatHolder | undefined {
+    for (const h of this.holders.values()) if (h.connId === connId) return h;
+    return undefined;
+  }
+
+  private unbind(info: ConnInfo) {
+    const b = info.bound;
+    info.bound = null;
+    if (b?.kind !== "player") return;
+    const h = this.holders.get(b.seat);
+    if (h && h.connId === info.conn.id && h.live) {
+      h.live = false;
+      this.seatNotLive(b.seat);
+    }
+  }
+
+  private seatLive(seat: number) {
+    const g = this.graceTimers.get(seat);
+    if (g) this.deps.scheduler.cancel(g);
+    this.graceTimers.delete(seat);
+    if (this.noHumansTimer) this.deps.scheduler.cancel(this.noHumansTimer);
+    this.noHumansTimer = null;
+    this.suspendDue = false;
+    if (!this.state.seats[seat]?.connected) this.enqueue(() => this.runSystem({ type: "PlayerConnection", seat, connected: true }));
+    if (this.state.pause?.reason === "noHumans") this.enqueue(() => this.runSystem({ type: "Unsuspend" }));
+  }
+
+  private seatNotLive(seat: number) {
+    this.startGrace(seat, this.L.disconnectGraceMs);
+    if (this.liveSeats().length === 0) this.startNoHumansTimer();
+  }
+
+  private startGrace(seat: number, ms: number) {
+    const old = this.graceTimers.get(seat);
+    if (old) this.deps.scheduler.cancel(old);
+    const t = this.deps.scheduler.at(this.deps.clock.mono() + ms, () =>
+      this.enqueue(() => {
+        if (this.graceTimers.get(seat) !== t) return;
+        this.graceTimers.delete(seat);
+        if (this.holders.get(seat)?.live) return;
+        this.runSystem({ type: "PlayerConnection", seat, connected: false });
+      }),
+    );
+    this.graceTimers.set(seat, t);
+  }
+
+  private startNoHumansTimer() {
+    if (this.noHumansTimer || this.liveSeats().length > 0) return;
+    const t = this.deps.scheduler.at(this.deps.clock.mono() + this.L.noHumansSuspendMs, () =>
+      this.enqueue(() => {
+        if (this.noHumansTimer !== t) return;
+        this.noHumansTimer = null;
+        if (this.liveSeats().length > 0) return;
+        this.suspendDue = true;
+        this.suspend();
+      }),
+    );
+    this.noHumansTimer = t;
+  }
+
+  private suspend(): Outcome {
+    const out = this.runSystem({ type: "Suspend" });
+    if (out.kind !== "failed") this.suspendDue = false;
+    if (out.kind === "committed") {
+      for (const info of this.conns.values()) if (info.bound?.kind === "spectator") info.conn.send(Msg.Notice, { kind: "suspended" });
+    }
+    return out;
+  }
+
+  // ---------- messages ----------
+
+  private onMessage(conn: Conn, type: string, raw: unknown) {
+    const info = this.conns.get(conn.id);
+    if (!info) return;
+    if (approxSize(raw) > MAX_MESSAGE_BYTES) {
+      if (type === Msg.Cmd && info.bound?.kind === "player") return this.ackError(info.conn, raw, "BAD_CMD", "message too large");
+      return this.closeConn(info, Close.PolicyViolation);
+    }
+    switch (type) {
+      case Msg.Hello:
+        return this.onHello(info, raw);
+      case Msg.Cmd:
+        return this.onCmd(info, raw);
+      case Msg.Sync:
+        return this.onSync(info, raw);
+      default:
+        if (!info.bound) return this.closeConn(info, Close.PolicyViolation);
+        this.log.debug({ gameId: this.gameId, type }, "ignored unknown message type");
+    }
+  }
+
+  private onHello(info: ConnInfo, raw: unknown) {
+    // One hello per socket: the client sends a new one only after a reconnect (a fresh
+    // ConnInfo). A repeat would be an unthrottled welcome, so it is a protocol violation.
+    if (info.bound) return this.closeConn(info, Close.PolicyViolation);
+    const probe = HelloVersionProbe.safeParse(raw);
+    if (!probe.success) return this.closeConn(info, Close.PolicyViolation);
+    if (!isSupportedProtocol(probe.data.protocolVersion) || probe.data.engineVersion !== ENGINE_VERSION) {
+      info.conn.send(Msg.Notice, { kind: "protocolMismatch", serverProtocol: PROTOCOL_VERSION, serverEngine: ENGINE_VERSION });
+      return this.closeConn(info, Close.ProtocolMismatch);
+    }
+    const parsed = Hello.safeParse(raw);
+    if (!parsed.success) return this.closeConn(info, Close.PolicyViolation);
+    const h = parsed.data;
+
+    if (h.seatToken !== undefined) {
+      const seat = this.seatForToken(h.seatToken);
+      if (seat === null) return this.closeConn(info, Close.AuthFailed);
+      if (!this.bindPlayer(info, seat, h.clientId, h.takeover === true)) return;
+    } else {
+      if (!this.deps.tickets.verify(h.spectatorTicket!, this.gameId, this.deps.clock.wall())) return this.closeConn(info, Close.AuthFailed);
+      if (this.spectatorCount() >= this.L.maxSpectators) return this.closeConn(info, Close.RoomFull);
+      info.bound = { kind: "spectator" };
+    }
+    if (info.helloTimer) this.deps.scheduler.cancel(info.helloTimer);
+    info.helloTimer = null;
+    this.sendWelcome(info, h.lastSeq ?? 0, false);
+  }
+
+  /** §10.1. Returns false when this conn was refused. */
+  private bindPlayer(info: ConnInfo, seat: number, clientId: string, takeover: boolean): boolean {
+    const sup = this.superseded.get(seat);
+    if (sup?.has(clientId) && !takeover) {
+      info.conn.send(Msg.Notice, { kind: "superseded" });
+      this.closeConn(info, Close.Superseded);
+      return false;
+    }
+    const cur = this.holders.get(seat);
+    let wasLive = cur?.live === true && cur.connId === info.conn.id;
+    if (cur && cur.connId !== info.conn.id) {
+      wasLive = cur.live;
+      const old = this.conns.get(cur.connId);
+      if (old) {
+        // Move the binding without a presence change.
+        old.bound = null;
+        this.clearConnTimers(old);
+        this.conns.delete(cur.connId);
+      }
+      if (cur.clientId === clientId) {
+        // Same tab on a newer socket: the old one is stale. If it is not stale (a
+        // duplicated tab), this code makes it stop like a superseded tab, not rejoin.
+        cur.conn?.close(Close.Replaced);
+      } else {
+        cur.conn?.send(Msg.Notice, { kind: "superseded" });
+        cur.conn?.close(Close.Superseded);
+        const set = this.superseded.get(seat) ?? new Set<string>();
+        set.add(cur.clientId);
+        while (set.size > MAX_SUPERSEDED) set.delete(set.values().next().value!);
+        this.superseded.set(seat, set);
+      }
+    }
+    if (takeover) this.superseded.get(seat)?.delete(clientId);
+    info.bound = { kind: "player", seat, clientId };
+    this.holders.set(seat, { connId: info.conn.id, clientId, conn: info.conn, live: true });
+    if (!wasLive) this.seatLive(seat);
+    return true;
+  }
+
+  private onSync(info: ConnInfo, raw: unknown) {
+    if (!info.bound) return this.closeConn(info, Close.PolicyViolation);
+    const p = SyncMsg.safeParse(raw);
+    if (!p.success) return this.closeConn(info, Close.PolicyViolation);
+    const st = info.sync;
+    const readyAt = st.lastServedAt + this.L.syncMinIntervalMs;
+    if (st.timer === null && this.deps.clock.mono() >= readyAt) return this.serveSync(info, p.data.fromSeq);
+    st.queuedFrom = Math.min(st.queuedFrom ?? Infinity, p.data.fromSeq);
+    if (st.timer) return;
+    st.timer = this.deps.scheduler.at(readyAt, () =>
+      this.enqueue(() => {
+        st.timer = null;
+        if (this.conns.get(info.conn.id) !== info || st.queuedFrom === null) return;
+        const from = st.queuedFrom;
+        st.queuedFrom = null;
+        this.serveSync(info, from);
+      }),
+    );
+  }
+
+  private serveSync(info: ConnInfo, fromSeq: number) {
+    info.sync.lastServedAt = this.deps.clock.mono();
+    this.sendWelcome(info, fromSeq === 0 ? 0 : fromSeq - 1, fromSeq === 0);
+  }
+
+  private onCmd(info: ConnInfo, raw: unknown) {
+    const b = info.bound;
+    if (!b || b.kind !== "player") return this.closeConn(info, Close.PolicyViolation);
+    const parsed = CmdMsg.safeParse(raw);
+    if (!parsed.success) return this.ackError(info.conn, raw, "BAD_CMD", "bad command");
+    const { cmdId, cmd } = parsed.data;
+    const seat = b.seat;
+    if (!this.takeToken(seat, this.buckets, this.L.cmdRatePerSec, this.L.cmdBurst)) return this.ack(info.conn, { cmdId, ok: false, error: { code: "RATE_LIMITED", msg: "too many commands" } });
+    if (this.draining) return this.ack(info.conn, { cmdId, ok: false, error: { code: "RETRY_LATER", msg: "server restarting" } });
+
+    // Dedupe: this seat's LRU, then the journal, then rejected_cmds.
+    const hit = this.dedupe.get(seat)?.get(cmdId);
+    if (hit) return this.ack(info.conn, hit.ok ? { cmdId, ok: true, seq: hit.seq } : { cmdId, ok: false, error: hit.error });
+    const actor = String(seat);
+    const acc = this.deps.persistence.findAccepted(this.gameId, cmdId);
+    if (acc) {
+      if (acc.actor !== actor) return this.ack(info.conn, { cmdId, ok: false, error: { code: "BAD_CMD", msg: "cmdId already used" } });
+      this.remember(seat, cmdId, { ok: true, seq: acc.seq });
+      return this.ack(info.conn, { cmdId, ok: true, seq: acc.seq });
+    }
+    const rej = this.deps.persistence.findRejected(this.gameId, cmdId);
+    if (rej) {
+      if (rej.actor !== actor) return this.ack(info.conn, { cmdId, ok: false, error: { code: "BAD_CMD", msg: "cmdId already used" } });
+      const error = JSON.parse(rej.errorJson) as { code: ErrorCode; msg: string };
+      this.remember(seat, cmdId, { ok: false, error });
+      return this.ack(info.conn, { cmdId, ok: false, error });
+    }
+
+    const out = this.execute({ actor: seat, cmd: cmd as Command }, cmdId);
+    switch (out.kind) {
+      case "rejected": {
+        const error = { code: out.error.code as ErrorCode, msg: out.error.msg.slice(0, 200) };
+        if (!TRANSIENT_ERRORS.has(error.code)) {
+          // Each stored rejection is an fsynced insert: a tighter bucket. Over it, nothing is
+          // stored and the client re-sends the same cmdId later.
+          if (!this.takeToken(seat, this.rejectBuckets, this.L.rejectRatePerSec, this.L.rejectBurst)) {
+            return this.ack(info.conn, { cmdId, ok: false, error: { code: "RATE_LIMITED", msg: "too many rejected commands" } });
+          }
+          try {
+            this.deps.persistence.reject(
+              { gameId: this.gameId, cmdId, actor, errorJson: JSON.stringify(error), createdAt: this.roomNow() },
+              this.L.rejectedKeptPerSeat,
+            );
+          } catch (err) {
+            this.log.error({ err, gameId: this.gameId, cmdId }, "storing a rejection failed");
+            return this.ack(info.conn, { cmdId, ok: false, error: { code: "INTERNAL", msg: "try again" } });
+          }
+          this.remember(seat, cmdId, { ok: false, error });
+        }
+        return this.ack(info.conn, { cmdId, ok: false, error });
+      }
+      case "committed":
+        this.remember(seat, cmdId, { ok: true, seq: out.entry.seq });
+        return this.afterApply(out.entry, { conn: info.conn, cmdId });
+      default:
+        return this.ack(info.conn, { cmdId, ok: false, error: { code: "INTERNAL", msg: "try again" } });
+    }
+  }
+
+  private takeToken(seat: number, buckets: Map<number, { tokens: number; at: number }>, ratePerSec: number, burst: number): boolean {
+    const t = this.deps.clock.mono();
+    const b = buckets.get(seat) ?? { tokens: burst, at: t };
+    b.tokens = Math.min(burst, b.tokens + ((t - b.at) / 1000) * ratePerSec);
+    b.at = t;
+    buckets.set(seat, b);
+    if (b.tokens < 1) return false;
+    b.tokens -= 1;
+    return true;
+  }
+
+  private remember(seat: number, cmdId: string, hit: DedupeHit) {
+    const m = this.dedupe.get(seat) ?? new Map<string, DedupeHit>();
+    m.delete(cmdId);
+    m.set(cmdId, hit);
+    while (m.size > this.L.dedupeLru) m.delete(m.keys().next().value!);
+    this.dedupe.set(seat, m);
+  }
+
+  private ack(conn: Conn, msg: AckMsg) {
+    conn.send(Msg.Ack, msg);
+  }
+
+  private ackError(conn: Conn, raw: unknown, code: ErrorCode, msg: string) {
+    const id = (raw as { cmdId?: unknown } | null)?.cmdId;
+    this.ack(conn, { cmdId: typeof id === "string" ? id.slice(0, 64) : "", ok: false, error: { code, msg } });
+  }
+
+  // ---------- pipeline ----------
+
+  /** decide, commit, apply. Nothing is sent and memory is unchanged until the commit returned. */
+  private execute(input: DecideInput, cmdId: string | null, makeSeat?: (events: GameEvent[], now: number) => NewSeatRow): Outcome {
+    const env = this.envelope;
+    const now = this.roomNow();
+    const rng = this.deps.rngFactory(env.rng.seed, env.rng.counter);
+    let r;
+    try {
+      r = decide(this.state, env.engine, input, { now, rng });
+    } catch (err) {
+      this.log.error({ err, gameId: this.gameId, cmd: input.cmd }, "decide threw");
+      return { kind: "failed" };
+    }
+    if (!r.ok) return { kind: "rejected", error: r.error };
+    if (r.events.length === 0) return { kind: "noop" };
+
+    const seq = this.head + 1;
+    const changed = r.secret !== env.engine || rng.counter !== env.rng.counter;
+    const next: Envelope = changed ? { v: 1, rng: { seed: env.rng.seed, counter: rng.counter }, engine: r.secret } : env;
+    const row: NewJournalRow = {
+      gameId: this.gameId,
+      seq,
+      cmdId,
+      actor: input.actor === "system" ? "system" : String(input.actor),
+      cmdJson: JSON.stringify(input.cmd),
+      eventsJson: JSON.stringify(r.events),
+      secretDeltaEnc: changed ? this.deps.secretBox.seal(JSON.stringify(next), `${this.gameId}:${seq}`) : null,
+      createdAt: now,
+    };
+    const status = this.statusAfter(r.events);
+    try {
+      const seat = makeSeat?.(r.events, now);
+      this.deps.persistence.commit(row, { ...(seat ? { seat } : {}), ...(status ? { status } : {}) });
+    } catch (err) {
+      this.log.error({ err, gameId: this.gameId, seq }, "journal commit failed");
+      return { kind: "failed" };
+    }
+    this.deps.hooks?.afterCommit?.(seq);
+
+    this.state = fold(this.state, r.events);
+    this.head = seq;
+    this.envelope = next;
+    if (status) this.roomStatus = status;
+    const entry: RingEntry = cmdId && input.actor !== "system" ? { seq, events: r.events, cause: { cmdId, by: input.actor } } : { seq, events: r.events };
+    this.pushRing(entry);
+    return { kind: "committed", entry };
+  }
+
+  private statusAfter(events: GameEvent[]): RoomStatus | undefined {
+    let s = this.roomStatus;
+    for (const e of events) {
+      if (e.e === "GameStarted") s = "active";
+      else if (e.e === "GamePaused" && e.reason === "noHumans") s = "suspended";
+      else if (e.e === "GameResumed" && this.roomStatus === "suspended") s = "active";
+    }
+    return s !== this.roomStatus ? s : undefined;
+  }
+
+  private runSystem(cmd: SystemCommand): Outcome {
+    if (this.disposed) return { kind: "noop" };
+    const out = this.execute({ actor: "system", cmd }, null);
+    if (out.kind === "committed") {
+      this.retryDelayMs = this.L.retryMinMs;
+      this.afterApply(out.entry);
+    } else if (out.kind === "failed") {
+      // Not re-armed from the state: the timer is already due and would fire again at once.
+      this.scheduleRetry();
+    } else {
+      if (out.kind === "rejected") this.log.warn({ gameId: this.gameId, cmd, error: out.error }, "system command rejected");
+      this.rearm(); // noop: a stale or early Timeout re-arms from the state
+    }
+    return out;
+  }
+
+  private applyRebase(): Outcome | null {
+    if (this.pendingRebase === null) return null;
+    const out = this.runSystem({ type: "RebaseTimers", deltaMs: this.pendingRebase });
+    if (out.kind !== "failed") {
+      this.pendingRebase = null;
+      this.rearm();
+    }
+    return out;
+  }
+
+  /** Backoff retry after a failed system command. While it is pending the engine timer is off. */
+  private scheduleRetry() {
+    this.cancelEngineTimer();
+    if (this.retryTimer || this.draining || this.disposed) return;
+    const delay = this.retryDelayMs;
+    this.retryDelayMs = Math.min(this.L.retryMaxMs, delay * 2);
+    const t = this.deps.scheduler.at(this.deps.clock.mono() + delay, () =>
+      this.enqueue(() => {
+        if (this.retryTimer !== t) return;
+        this.retryTimer = null;
+        this.reconcile();
+      }),
+    );
+    this.retryTimer = t;
+  }
+
+  private cancelRetry() {
+    if (this.retryTimer) this.deps.scheduler.cancel(this.retryTimer);
+    this.retryTimer = null;
+  }
+
+  /**
+   * Re-derives every system duty from the state and the live presence and writes what is
+   * missing: the restore rebase, seat presence, Unsuspend, Suspend, then the engine timer.
+   * Stops at the first failure (which schedules the next retry).
+   */
+  private reconcile() {
+    if (this.draining || this.disposed) return;
+    if (this.applyRebase()?.kind === "failed") return;
+    for (const s of this.state.seats) {
+      if (this.graceTimers.has(s.seat)) continue; // decided when its grace ends
+      const live = this.holders.get(s.seat)?.live === true;
+      if (s.connected !== live && this.runSystem({ type: "PlayerConnection", seat: s.seat, connected: live }).kind === "failed") return;
+    }
+    const anyLive = this.liveSeats().length > 0;
+    if (this.state.pause?.reason === "noHumans" && anyLive && this.runSystem({ type: "Unsuspend" }).kind === "failed") return;
+    if (this.suspendDue) {
+      if (anyLive) this.suspendDue = false;
+      else if (this.suspend().kind === "failed") return;
+    }
+    this.rearm();
+  }
+
+  /** Broadcast, ack the sender, re-arm, snapshot. */
+  private afterApply(entry: RingEntry, sender?: { conn: Conn; cmdId: string }) {
+    this.broadcast(entry);
+    if (sender) this.ack(sender.conn, { cmdId: sender.cmdId, ok: true, seq: entry.seq });
+    this.rearm();
+    if (entry.seq % this.L.snapshotEvery === 0 || entry.events.some((e) => e.e === "TurnEnded")) this.writeSnapshot();
+  }
+
+  private broadcast(entry: RingEntry) {
+    const checkpoint = isHashCheckpoint(entry.seq, entry.events);
+    const perViewer = new Map<string, { events: GameEvent[]; hash?: string }>();
+    for (const info of this.conns.values()) {
+      if (!info.bound) continue;
+      const v = viewerOf(info.bound);
+      let c = perViewer.get(String(v));
+      if (!c) {
+        c = { events: redactFor(entry.events, v) };
+        if (checkpoint) c.hash = stateHash(projectFor(this.state, v));
+        perViewer.set(String(v), c);
+      }
+      const msg: EvMsg = { seq: entry.seq, events: c.events };
+      if (entry.cause) msg.cause = entry.cause;
+      if (c.hash !== undefined) msg.hash = c.hash;
+      info.conn.send(Msg.Ev, msg);
+    }
+  }
+
+  private pushRing(entry: RingEntry) {
+    this.ring.push(entry);
+    if (this.ring.length > this.L.ringSize) this.ring.shift();
+  }
+
+  // ---------- catch-up ----------
+
+  /** §8. lastSeq 0 (or forceSnapshot) means snapshot. */
+  private sendWelcome(info: ConnInfo, lastSeq: number, forceSnapshot: boolean) {
+    const b = info.bound!;
+    const v = viewerOf(b);
+    const you: You = b.kind === "player" ? { kind: "player", seat: b.seat, isHost: b.seat === this.state.hostSeat } : { kind: "spectator" };
+    const base = {
+      you,
+      gameId: this.gameId,
+      code: this.code,
+      serverNow: this.roomNow(),
+      seq: this.head,
+      hash: stateHash(projectFor(this.state, v)),
+      ...(this.seedCommitment ? { seedCommitment: this.seedCommitment } : {}),
+    };
+    const snapshot = forceSnapshot || lastSeq <= 0 || lastSeq > this.head || this.head - lastSeq > this.L.snapshotThreshold;
+    const msg: Welcome = snapshot
+      ? { ...base, snapshot: projectFor(this.state, v) }
+      : { ...base, events: this.entriesFrom(lastSeq + 1).map((e) => toBatch(e, v)) };
+    info.conn.send(Msg.Welcome, msg);
+  }
+
+  private entriesFrom(from: number): RingEntry[] {
+    if (from > this.head) return [];
+    const first = this.ring[0]?.seq;
+    if (first !== undefined && first <= from) return this.ring.slice(from - first);
+    return this.deps.persistence.journalFrom(this.gameId, from, this.head - from + 1).map((row) => {
+      const events = JSON.parse(row.eventsJson) as GameEvent[];
+      return row.cmdId ? { seq: row.seq, events, cause: { cmdId: row.cmdId, by: Number(row.actor) } } : { seq: row.seq, events };
+    });
+  }
+
+  // ---------- timers and snapshots ----------
+
+  private cancelEngineTimer() {
+    if (this.engineTimer) this.deps.scheduler.cancel(this.engineTimer);
+    this.engineTimer = null;
+    if (this.heartbeatTimer) this.deps.scheduler.cancel(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+  }
+
+  /**
+   * One engine timer per room, on the monotonic clock. Off while draining, before the
+   * restore rebase is written, and while a retry is pending (the retry re-arms it).
+   */
+  private rearm() {
+    this.cancelEngineTimer();
+    if (this.draining || this.disposed || this.pendingRebase !== null || this.retryTimer) return;
+    const t = nextTimer(this.state);
+    if (!t) return;
+    const monoDue = this.deps.clock.mono() + (t.dueAt - this.roomNow());
+    const h = this.deps.scheduler.at(monoDue, () =>
+      this.enqueue(() => {
+        if (this.engineTimer !== h) return;
+        this.engineTimer = null;
+        this.runSystem({ type: "Timeout", timerToken: t.timerToken });
+      }),
+    );
+    this.engineTimer = h;
+    this.armHeartbeat();
+  }
+
+  /**
+   * While the turn clock runs, refresh rooms.updated_at every heartbeatMs after the last
+   * commit. After a crash, restore measures downtime from it instead of from the last
+   * event, so a crash does not hand the active player a fresh turn.
+   */
+  private armHeartbeat() {
+    const t = this.deps.scheduler.at(this.deps.clock.mono() + this.L.heartbeatMs, () =>
+      this.enqueue(() => {
+        if (this.heartbeatTimer !== t) return;
+        this.heartbeatTimer = null;
+        try {
+          this.deps.persistence.heartbeat(this.gameId, this.roomNow());
+        } catch (err) {
+          this.log.warn({ err, gameId: this.gameId }, "heartbeat write failed");
+        }
+        if (this.engineTimer) this.armHeartbeat();
+      }),
+    );
+    this.heartbeatTimer = t;
+  }
+
+  private writeSnapshot() {
+    try {
+      const seq = this.head;
+      this.deps.persistence.writeSnapshot(
+        {
+          gameId: this.gameId,
+          seq,
+          stateJson: JSON.stringify(this.state),
+          secretEnc: this.deps.secretBox.seal(JSON.stringify(this.envelope), `${this.gameId}:snap:${seq}`),
+          publicHash: stateHash(projectFor(this.state, "spectator")),
+          createdAt: this.roomNow(),
+        },
+        this.L.snapshotsKept,
+      );
+      this.lastSnapshotSeq = seq;
+    } catch (err) {
+      this.log.error({ err, gameId: this.gameId }, "snapshot write failed");
+    }
+  }
+}
+
+const viewerOf = (b: Binding): Viewer => (b.kind === "player" ? b.seat : "spectator");
+
+function toBatch(e: RingEntry, v: Viewer): EvBatch {
+  const b: EvBatch = { seq: e.seq, events: redactFor(e.events, v) };
+  if (e.cause) b.cause = e.cause;
+  return b;
+}

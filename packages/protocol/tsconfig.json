@@ -1,1 +1,1 @@
-{ "extends": "@game/config/tsconfig.base.json", "include": ["src"] }
+{ "extends": "@game/config/tsconfig.base.json", "include": ["src", "test"] }
