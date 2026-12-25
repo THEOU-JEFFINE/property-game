@@ -1,5 +1,5 @@
 // Ports the RoomRuntime depends on (docs/stage1-design.md §6.2). No Colyseus here.
-import type { JournalRow, NewJournalRow, NewRoomRow, NewSeatRow, RoomRow, SeatRow, SnapshotRow } from "@game/db";
+import type { GameResultRow, JournalRow, NewJournalRow, NewRoomRow, NewSeatRow, RoomRow, SeatRow, SnapshotRow } from "@game/db";
 import type { Rng } from "@game/engine";
 import type { RoomStatus, ServerPayloads } from "@game/protocol";
 
@@ -30,10 +30,14 @@ export interface Persistence {
   getRoom(gameId: string): RoomRow | null;
   /** Status lobby, active or suspended. */
   getLiveRoomByCode(code: string): RoomRow | null;
+  /** The finished room holding this code (codes stay taken until archived). */
+  getFinishedRoomByCode(code: string): RoomRow | null;
+  gameResult(gameId: string): GameResultRow | null;
   /** Throws CodeTakenError when the code is used by another non-archived room. */
   createRoom(room: NewRoomRow, seat: NewSeatRow, first: NewJournalRow): void;
   seats(gameId: string): SeatRow[];
-  commit(row: NewJournalRow, extra?: { seat?: NewSeatRow; status?: RoomStatus }): void;
+  /** The journal row and its side effects in one transaction. */
+  commit(row: NewJournalRow, extra?: CommitExtra): void;
   /** Stores a rule rejection and keeps only the newest `keepPerActor` rows for that actor. */
   reject(row: { gameId: string; cmdId: string; actor: string; errorJson: string; createdAt: number }, keepPerActor: number): void;
   findAccepted(gameId: string, cmdId: string): { seq: number; actor: string } | null;
@@ -55,6 +59,21 @@ export interface Persistence {
    * except the listed gameIds. Returns how many were archived.
    */
   archiveIdleLobbies(before: number, except: readonly string[]): number;
+}
+
+/** Row changes written in the same transaction as a journal row. */
+export interface CommitExtra {
+  /** AddPlayer: the new seat. */
+  seat?: NewSeatRow;
+  /** PlayerLeftLobby: the seat row is deleted (the seat is free again). */
+  deleteSeat?: number;
+  /** HostReissueSeat: the seat's new token hash. */
+  rotateSeat?: { seat: number; tokenHash: Buffer };
+  status?: RoomStatus;
+  /** GameEnded: rooms.seed_reveal and ended_at (status should be 'finished'). */
+  seedReveal?: string;
+  /** GameEnded: the game_results row. */
+  result?: GameResultRow;
 }
 
 export class CodeTakenError extends Error {

@@ -9,3 +9,4 @@ export * from "./link";
 export * from "./handover";
 export * from "./ids";
 export * from "./transport";
+export * from "./local";

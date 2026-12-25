@@ -123,3 +123,11 @@ export async function rawJoin(rt: string, code: string, name = "raw"): Promise<R
   client.http.options.credentials = "omit";
   return wrapRawRoom(name, await client.joinById(code, {}));
 }
+
+/**
+ * Sends several cmds back to back in one tick (no await in between), one per raw player,
+ * so the server receives them together. Returns the cmdIds in order.
+ */
+export function rawTogether(sends: Array<{ p: RawPlayer; cmd: CmdMsg["cmd"]; cmdId?: string }>): string[] {
+  return sends.map(({ p, cmd, cmdId }) => p.cmd(cmd, cmdId));
+}

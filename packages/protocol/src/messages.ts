@@ -1,6 +1,7 @@
-import type { GameEvent, GameState } from "@game/engine";
+import type { GameState } from "@game/engine";
 import { z } from "zod";
-import { Command, WireError } from "./commands";
+import { Command, PlayerId, WireError } from "./commands";
+import { GameEvent } from "./events";
 
 /** UUID or any url-safe id, 8..64 chars. */
 export const CmdId = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/);
@@ -58,11 +59,12 @@ export interface ClientPayloads {
 
 // ---------- server to client ----------
 
-const EventSchema = z.custom<GameEvent>((v) => typeof v === "object" && v !== null && typeof (v as { e?: unknown }).e === "string");
+/** Full event schema (events.ts). Snapshots are checked only loosely: the hash check covers them. */
+const EventSchema = GameEvent;
 const StateSchema = z.custom<GameState>((v) => typeof v === "object" && v !== null && typeof (v as { gameId?: unknown }).gameId === "string");
 
 export const You = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("player"), seat: Seat, isHost: z.boolean() }),
+  z.object({ kind: z.literal("player"), seat: Seat, playerId: PlayerId, isHost: z.boolean() }),
   z.object({ kind: z.literal("spectator") }),
 ]);
 export type You = z.infer<typeof You>;
@@ -93,14 +95,15 @@ export const Welcome = z
     hash: z.string(),
     snapshot: StateSchema.optional(),
     events: z.array(EvBatch).optional(),
-    /** sha256 hex of the room's RNG seed, fixed at create (plan §5 row 5). Revealed at game end (Stage 2). */
+    /** sha256(seed || salt) hex, fixed at create. The seed and salt are revealed in GameEnded.seedReveal. */
     seedCommitment: z.string().optional(),
   })
   .refine((w) => (w.snapshot === undefined) !== (w.events === undefined), { message: "exactly one of snapshot or events" });
 export type Welcome = z.infer<typeof Welcome>;
 
 export const AckMsg = z.discriminatedUnion("ok", [
-  z.object({ cmdId: CmdId, ok: z.literal(true), seq: z.number().int().min(1) }),
+  /** seatToken: only in the host's ack for HostReissueSeat (never journaled, never broadcast). */
+  z.object({ cmdId: CmdId, ok: z.literal(true), seq: z.number().int().min(1), seatToken: SeatToken.optional() }),
   z.object({ cmdId: z.string().max(64), ok: z.literal(false), error: WireError }),
 ]);
 export type AckMsg = z.infer<typeof AckMsg>;

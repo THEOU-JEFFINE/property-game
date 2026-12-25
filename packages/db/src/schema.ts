@@ -15,7 +15,7 @@ export const rooms = sqliteTable(
     hostSeat: integer("host_seat").notNull().default(0),
     engineVersion: integer("engine_version").notNull(),
     protocolVersion: integer("protocol_version").notNull(),
-    /** Engine config (ToyConfig) as JSON; recovery starts from initialState(config). */
+    /** Engine InitConfig as JSON; recovery starts from initialState(config). */
     configJson: text("config_json").notNull(),
     /** sha256 hex of the RNG seed; the seed itself is only in the encrypted secret. */
     seedCommitment: text("seed_commitment"),
@@ -121,6 +121,21 @@ export const snapshots = sqliteTable(
   (t) => [primaryKey({ columns: [t.gameId, t.seq] })],
 );
 
+/** One row per finished game, written with the GameEnded journal row (plan §8). */
+export const gameResults = sqliteTable("game_results", {
+  gameId: text("game_id")
+    .primaryKey()
+    .references(() => rooms.gameId),
+  finishedAt: integer("finished_at").notNull(),
+  /** PlayerId[] as JSON. */
+  winnersJson: text("winners_json").notNull(),
+  reason: text("reason").notNull(),
+  /** Record<PlayerId, Money> as JSON. */
+  netWorthsJson: text("net_worths_json").notNull(),
+  rounds: integer("rounds").notNull(),
+  durationS: integer("duration_s").notNull(),
+});
+
 export type RoomRow = typeof rooms.$inferSelect;
 export type NewRoomRow = typeof rooms.$inferInsert;
 export type SeatRow = typeof seats.$inferSelect;
@@ -129,3 +144,4 @@ export type JournalRow = typeof journal.$inferSelect;
 export type NewJournalRow = typeof journal.$inferInsert;
 export type RejectedCmdRow = typeof rejectedCmds.$inferSelect;
 export type SnapshotRow = typeof snapshots.$inferSelect;
+export type GameResultRow = typeof gameResults.$inferSelect;

@@ -1,4 +1,3 @@
-import { DEFAULT_CONFIG } from "@game/engine";
 import { Limits } from "@game/protocol";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
@@ -27,8 +26,6 @@ export interface Config {
   reconnectSeconds: number;
   /** Multiplies the per-IP REST limits (5/20/30/20 per minute). Above 1 only for tests or a LAN party behind one IP. */
   restLimitScale: number;
-  /** Toy engine turn length for new rooms (ms). */
-  turnMs: number;
 }
 
 export function parseSecretKey(b64: string): Buffer {
@@ -58,7 +55,6 @@ export function loadConfig(overrides: Partial<Config> = {}, env: NodeJS.ProcessE
     gameSecretKey: env.GAME_SECRET_KEY ? parseSecretKey(env.GAME_SECRET_KEY) : null,
     reconnectSeconds: Number(env.RECONNECT_HOLD_SEC ?? Limits.RECONNECT_HOLD_SEC),
     restLimitScale: Number(env.REST_LIMIT_SCALE ?? 1),
-    turnMs: Number(env.TURN_MS ?? DEFAULT_CONFIG.turnMs),
     ...overrides,
   };
   const open = cfg.allowedOrigins.length === 0 && !cfg.allowedOriginPattern;
@@ -69,7 +65,6 @@ export function loadConfig(overrides: Partial<Config> = {}, env: NodeJS.ProcessE
     throw new Error("Refusing to start: set GAME_SECRET_KEY (base64, 32 bytes) in production.");
   }
   if (!(cfg.restLimitScale >= 1)) throw new Error("REST_LIMIT_SCALE must be a number >= 1.");
-  if (!(Number.isInteger(cfg.turnMs) && cfg.turnMs >= 1000)) throw new Error("TURN_MS must be an integer >= 1000.");
   return cfg;
 }
 

@@ -3,7 +3,7 @@ import { Close, Limits, type CmdMsg, type Hello } from "@game/protocol";
 import type { Room } from "@colyseus/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ColyseusTransport, LEAVE_TIMEOUT_MS, OFFLINE_RETRY_MS, RECOVER_DELAYS_MS, memoryStorage, randomId, wrapColyseusRoom } from "../src";
-import { CODE, FakeBackend, History, TOKEN, channelHub, connected, flush } from "./fakes";
+import { CODE, FakeBackend, History, TOKEN, channelHub, connected, flush, CMD } from "./fakes";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -28,13 +28,13 @@ describe("review fixes: sync-client", () => {
 
     // The server DB was restored to an earlier point and the timeline differs.
     const now = new History();
-    for (let i = 0; i < 3; i++) now.push([{ e: "ConnectionChanged", seat: 1, connected: i % 2 === 0 }]);
+    for (let i = 0; i < 3; i++) now.push([{ e: "ConnectionChanged", player: "p1", connected: i % 2 === 0, at: 0, removeAt: null }]);
     link.drop();
     link.reconnect();
     link.deliver("welcome", now.snapshotWelcome(0));
     expect(t.seq).toBe(now.seq);
     while (now.seq < at + 2) {
-      const b = now.push([{ e: "ConnectionChanged", seat: 1, connected: now.seq % 3 === 0 }]);
+      const b = now.push([{ e: "ConnectionChanged", player: "p1", connected: now.seq % 3 === 0, at: 0, removeAt: null }]);
       link.deliver("ev", b);
     }
     expect(t.seq).toBe(at + 2);
@@ -74,7 +74,7 @@ describe("review fixes: sync-client", () => {
     const h = new History();
     const giveUp = vi.fn();
     const { t, backend, link } = await connected(h, { onGiveUp: giveUp });
-    const c = t.send({ type: "Draw" });
+    const c = t.send(CMD);
     backend.failRejoin = new TypeError("fetch failed");
     link.close(4003);
     await vi.advanceTimersByTimeAsync(budgetMs + 3 * OFFLINE_RETRY_MS);
@@ -112,7 +112,7 @@ describe("review fixes: sync-client", () => {
   it("a PAUSED command is re-sent when a snapshot shows the game resumed", async () => {
     const h = new History();
     const { t, link } = await connected(h);
-    const c = t.send({ type: "Draw" });
+    const c = t.send(CMD);
     link.deliver("ack", { cmdId: c.cmdId, ok: false, error: { code: "PAUSED", msg: "" } });
     link.clear();
     t.sync(0);

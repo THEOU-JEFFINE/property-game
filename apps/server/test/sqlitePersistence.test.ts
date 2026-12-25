@@ -6,7 +6,8 @@ import { CodeTakenError } from "../src/runtime/ports";
 import { RoomRuntime } from "../src/runtime/RoomRuntime";
 import { createSqlitePersistence } from "../src/runtime/sqlitePersistence";
 import { migrationsFolder, tempDataDir } from "./harness";
-import { ackFor, cmd, makeWorld, player, startGame } from "./runtime/world";
+import { verifySeedReveal } from "../src/crypto/hmacRng";
+import { ackFor, cmd, makeWorld, ok, pidAt, player, startGame, stateOf, turnConn } from "./runtime/world";
 
 function sqliteWorld(dir = tempDataDir()) {
   const { db, sqlite } = openDb(path.join(dir, "game.db"), migrationsFolder);
@@ -19,21 +20,25 @@ function sqliteWorld(dir = tempDataDir()) {
 describe("sqlitePersistence", () => {
   it("runs the runtime end to end: commit, reject, dedupe, snapshots, restore", async () => {
     const { w, p, sqlite, dir } = sqliteWorld();
-    const { runtime: rt, seatToken } = RoomRuntime.create(w.deps, { gameId: "g-1", code: "ABCDEF", hostName: "host", config: { turnMs: 60_000 } });
+    const { runtime: rt, seatToken } = RoomRuntime.create(w.deps, { gameId: "g-1", code: "ABCDEF", hostName: "host" });
     expect(() => RoomRuntime.create(w.deps, { gameId: "g-2", code: "ABCDEF", hostName: "x" })).toThrow(CodeTakenError);
     const { seatToken: t1 } = await rt.claimSeat("p1");
-    const [p0, p1] = startGame(rt, [seatToken, t1]);
+    const conns = startGame(rt, [seatToken, t1]);
+    const startSeq = rt.seq;
     expect(p.getRoom("g-1")).toMatchObject({ status: "active", startedAt: expect.any(Number) });
     expect(p.getLiveRoomByCode("ABCDEF")!.gameId).toBe("g-1");
 
+    w.sched.advance(4_000); // past the pacing floor
     const stepId = rt.debugState().state.stepId;
-    const bad = cmd(rt, p1!, { type: "Roll", stepId });
-    const good = cmd(rt, p0!, { type: "Roll", stepId });
-    cmd(rt, p0!, { type: "Draw" });
-    cmd(rt, p0!, { type: "EndTurn", stepId: rt.debugState().state.stepId });
-    expect(p.findRejected("g-1", bad)).toMatchObject({ actor: "1" });
-    expect(p.findAccepted("g-1", good)).toMatchObject({ actor: "0" });
-    expect(p.latestSnapshot("g-1")!.seq).toBe(rt.seq); // TurnEnded snapshot
+    const turn = turnConn(rt, conns);
+    const other = conns.find((c) => c !== turn)!;
+    const turnSeat = conns.indexOf(turn);
+    const bad = cmd(rt, other, { type: "Roll", stepId });
+    const good = cmd(rt, turn, { type: "Roll", stepId });
+    expect(ackFor(turn, good)).toMatchObject({ ok: true });
+    expect(p.findRejected("g-1", bad)).toMatchObject({ actor: pidAt(rt, 1 - turnSeat) });
+    expect(p.findAccepted("g-1", good)).toMatchObject({ actor: pidAt(rt, turnSeat) });
+    expect(p.latestSnapshot("g-1")!.seq).toBe(startSeq); // the TurnStarted snapshot
     for (let i = 0; i < 5; i++) p.writeSnapshot({ ...p.latestSnapshot("g-1")!, seq: 100 + i }, 3);
     expect(sqlite.prepare("select seq from snapshots order by seq").all()).toEqual([{ seq: 102 }, { seq: 103 }, { seq: 104 }]);
     sqlite.prepare("delete from snapshots").run();
@@ -46,10 +51,11 @@ describe("sqlitePersistence", () => {
     again.w.clock.wallNow = w.clock.wallNow;
     const rt2 = RoomRuntime.restore(again.w.deps, "g-1");
     expect(rt2.debugState().secret).toEqual(before.secret);
-    expect(rt2.debugState().state.seats).toEqual(before.state.seats);
-    const q1 = player(rt2, t1);
-    cmd(rt2, q1, { type: "Roll", stepId }, bad);
-    expect(ackFor(q1, bad)).toMatchObject({ ok: false, error: { code: "NOT_YOUR_TURN" } });
+    const strip = (ps: typeof before.state.players) => ps.map(({ conn: _c, ...rest }) => rest);
+    expect(strip(rt2.debugState().state.players)).toEqual(strip(before.state.players));
+    const q = player(rt2, [seatToken, t1][1 - turnSeat]!);
+    cmd(rt2, q, { type: "Roll", stepId }, bad);
+    expect(ackFor(q, bad)).toMatchObject({ ok: false, error: { code: "NOT_YOUR_TURN" } });
     expect(rt2.seatForToken(seatToken)).toBe(0);
     again.sqlite.close();
   });
@@ -81,6 +87,43 @@ describe("sqlitePersistence", () => {
     expect(p.getLiveRoomByCode("BBBBBB")).toBeNull();
     expect(p.archiveIdleLobbies(updated + 60_000, ["g-1"])).toBe(0);
     expect(p.archiveIdleLobbies(updated + 60_000, [])).toBe(1);
+    sqlite.close();
+  });
+
+  it("commit extras: a lobby kick deletes the seat row, a reissue rotates its hash, GameEnded writes the reveal", async () => {
+    const { w, p, sqlite } = sqliteWorld();
+    const { runtime: rt, seatToken } = RoomRuntime.create(w.deps, { gameId: "g-1", code: "ABCDEF", hostName: "host" });
+    const a = await rt.claimSeat("a");
+    const b = await rt.claimSeat("b");
+    const host = player(rt, seatToken);
+    ok(rt, host, { type: "HostKick", player: pidAt(rt, 2) });
+    expect(p.seats("g-1").map((s) => s.seat)).toEqual([0, 1]);
+    expect(rt.seatForToken(b.seatToken)).toBeNull();
+    const c = await rt.claimSeat("c");
+    expect(c.seat).toBe(2);
+    expect(p.seats("g-1").map((s) => s.displayName)).toEqual(["host", "a", "c"]);
+
+    const id = cmd(rt, host, { type: "HostReissueSeat", seat: 1 });
+    const token = (ackFor(host, id) as { seatToken: string }).seatToken;
+    expect(Buffer.compare(p.seats("g-1")[1]!.tokenHash, hashToken(token))).toBe(0);
+    expect(p.seats("g-1")[1]!.rotatedAt).toEqual(expect.any(Number));
+    expect(rt.seatForToken(a.seatToken)).toBeNull();
+
+    const conns = startGame(rt, [seatToken, token, c.seatToken]);
+    for (const conn of conns) if (stateOf(rt).phase.t !== "gameOver") ok(rt, conn, { type: "VoteEndGame", yes: true });
+    expect(stateOf(rt).phase.t).toBe("gameOver");
+    const room = p.getRoom("g-1")!;
+    expect(room.status).toBe("finished");
+    expect(room.endedAt).toEqual(expect.any(Number));
+    expect(verifySeedReveal(room.seedCommitment!, room.seedReveal!)).toBe(true);
+    // The game_results row, and the finished room found by its code.
+    expect(p.getLiveRoomByCode("ABCDEF")).toBeNull();
+    expect(p.getFinishedRoomByCode("ABCDEF")!.gameId).toBe("g-1");
+    const res = p.gameResult("g-1")!;
+    expect(res).toMatchObject({ gameId: "g-1", reason: "vote", finishedAt: room.endedAt, rounds: 1 });
+    expect(JSON.parse(res.winnersJson)).toEqual(stateOf(rt).phase.t === "gameOver" && (stateOf(rt).phase as { winners: string[] }).winners);
+    expect(Object.keys(JSON.parse(res.netWorthsJson) as object)).toHaveLength(3);
+    expect(res.durationS).toBeGreaterThanOrEqual(0);
     sqlite.close();
   });
 });

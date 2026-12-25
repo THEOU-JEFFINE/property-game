@@ -1,0 +1,58 @@
+name: Nightly
+
+# Stage 2 exit criterion (plan §13): zero invariant failures over 10,000 random 12-player games,
+# every invariant after every step (--every 1). Seeds 1-10000 in 10 matrix shards of 1,000;
+# each shard runs 4 processes of 250 seeds on the runner's 4 cores. Every pull request and push
+# still runs the 200-game slice (tools/sim/test, part of `pnpm test` in ci.yml).
+on:
+  schedule:
+    - cron: "43 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  invariants:
+    name: invariants shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Exit 1 on any invariant failure, dead end or crashed process. The JSON report is the last output.
+      - run: >-
+          pnpm --filter @game/sim invariants:10k --
+          --games 10000 --shards 10 --shard-index ${{ matrix.shard }} --parallel 4
+          --seed 1 --every 1 --players 12
+          | tee invariants-shard-${{ matrix.shard }}.log
+        shell: bash -o pipefail {0}
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: invariants-shard-${{ matrix.shard }}
+          path: invariants-shard-${{ matrix.shard }}.log
+          retention-days: 14
+
+  summary:
+    # One required-looking check that is red when any shard is red.
+    needs: [invariants]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "invariant shards: ${{ needs.invariants.result }}"
+          test "${{ needs.invariants.result }}" = "success"

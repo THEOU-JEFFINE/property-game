@@ -1,4 +1,4 @@
-import { createTestRng, legalActions, type Command, type GameState, type Rng, type Viewer } from "@game/engine";
+import { createTestRng, legalActions, type Command, type GameEvent, type GameState, type Phase, type PlayerId, type Rng, type Viewer } from "@game/engine";
 import type { AckMsg } from "@game/protocol";
 import { ColyseusTransport, RestClient, memoryStorage, type Backend, type ConnectOptions } from "@game/sync-client";
 import { waitFor, withTimeout } from "./wait";
@@ -26,8 +26,16 @@ export class Bot implements Watcher {
     return this.t.state;
   }
 
+  /** From the welcome; null before it. */
+  get playerId(): PlayerId | null {
+    const you = this.t.you;
+    return you?.kind === "player" ? you.playerId : null;
+  }
+
+  /** Legal commands now, on the server clock (so no Roll before opensAt). */
   legal(): Command[] {
-    return this.t.state ? legalActions(this.t.state, this.seat) : [];
+    const id = this.playerId;
+    return this.t.state && id ? legalActions(this.t.state, id, this.t.serverNow()) : [];
   }
 
   send(cmd: Command): { cmdId: string; ack: Promise<AckMsg> } {
@@ -136,16 +144,36 @@ export async function spawnTable(o: TableOptions): Promise<Table> {
   };
 }
 
+/** Commands random play skips unless asked: they stall, end or wreck the game. */
+export const DISRUPTIVE: ReadonlySet<Command["type"]> = new Set([
+  "HostPause",
+  "HostResume",
+  "HostKick",
+  "HostLock",
+  "HostReissueSeat",
+  "HostTransfer",
+  "HostSetRules",
+  "DeclareBankruptcy",
+  "VoteEndGame",
+]);
+
 export interface RandomActionsOptions {
   seed: number;
   steps: number;
-  /** Pause can stall every bot until the host resumes. Off by default. */
+  /** Allow the DISRUPTIVE commands. Off by default. */
   allowPause?: boolean;
   /** Wait for each ack before the next step (default true). */
   awaitAcks?: boolean;
   ackTimeoutMs?: number;
   /** Extra filter on candidate commands. */
   filter?: (bot: Bot, cmd: Command) => boolean;
+  /** When no bot can act, wait up to this long for one (a roll not open yet, a timer). Default 0: stop. */
+  idleMs?: number;
+  /**
+   * Weight of each (bot, command) pair; 0 drops it. Given: one weighted pick over all pairs.
+   * Not given: a random bot, then a random command of that bot.
+   */
+  weight?: (bot: Bot, cmd: Command) => number;
 }
 
 export interface RandomActionsResult {
@@ -162,25 +190,106 @@ export async function randomActions(bots: Bot[], o: RandomActionsOptions): Promi
   const rng: Rng = createTestRng(o.seed);
   const res: RandomActionsResult = { sent: 0, accepted: 0, rejected: [] };
   const pending: Promise<void>[] = [];
-  for (let step = 0; step < o.steps; step++) {
-    const choices = bots
+  const options = () =>
+    bots
       .filter((b) => b.t.status === "live" || b.t.status === "syncing")
-      .map((b) => ({ b, cmds: b.legal().filter((c) => (o.allowPause || (c.type !== "Pause" && c.type !== "Resume")) && (!o.filter || o.filter(b, c))) }))
+      .map((b) => ({ b, cmds: b.legal().filter((c) => (o.allowPause || !DISRUPTIVE.has(c.type)) && (!o.filter || o.filter(b, c))) }))
       .filter((x) => x.cmds.length > 0);
+  for (let step = 0; step < o.steps; step++) {
+    let choices = options();
+    for (let waited = 0; choices.length === 0 && waited < (o.idleMs ?? 0); waited += 20) {
+      await new Promise((r) => setTimeout(r, 20));
+      choices = options();
+    }
     if (choices.length === 0) break;
-    const pick = choices[rng.int(choices.length)]!;
-    const cmd = pick.cmds[rng.int(pick.cmds.length)]!;
-    const { ack } = pick.b.send(cmd);
+    const chosen = o.weight ? weighted(rng, choices, o.weight) : pickUniform(rng, choices);
+    if (!chosen) break;
+    const { b, cmd } = chosen;
+    const { ack } = b.send(cmd);
     res.sent++;
-    const done = withTimeout(ack, o.ackTimeoutMs ?? 5000, `${pick.b.name} ${cmd.type}`).then((a) => {
+    const done = withTimeout(ack, o.ackTimeoutMs ?? 5000, `${b.name} ${cmd.type}`).then((a) => {
       if (a.ok) res.accepted++;
-      else res.rejected.push({ bot: pick.b.name, cmd, code: a.error.code });
+      else res.rejected.push({ bot: b.name, cmd, code: a.error.code });
     });
     if (o.awaitAcks ?? true) await done;
     else pending.push(done);
   }
   await Promise.all(pending);
   return res;
+}
+
+function pickUniform(rng: Rng, choices: { b: Bot; cmds: Command[] }[]): { b: Bot; cmd: Command } {
+  const pick = choices[rng.int(choices.length)]!;
+  return { b: pick.b, cmd: pick.cmds[rng.int(pick.cmds.length)]! };
+}
+
+/** Weighted pick over every (bot, command) pair, in bot then command order. Null if all weigh 0. */
+function weighted(rng: Rng, choices: { b: Bot; cmds: Command[] }[], weight: (b: Bot, c: Command) => number): { b: Bot; cmd: Command } | null {
+  const pairs = choices.flatMap(({ b, cmds }) => cmds.map((cmd) => ({ b, cmd, w: Math.max(0, weight(b, cmd)) })));
+  const total = pairs.reduce((a, p) => a + p.w, 0);
+  if (total <= 0) return null;
+  let x = (rng.int(2 ** 30) / 2 ** 30) * total;
+  for (const p of pairs) {
+    if (x < p.w) return p;
+    x -= p.w;
+  }
+  return pairs.findLast((p) => p.w > 0) ?? null;
+}
+
+/**
+ * Optionally sets the rules (HostSetRules), then every non-host sets ready and the host
+ * (seat 0) starts. Resolves when all see the game.
+ */
+export async function startGame(t: Table, o: { rules?: Extract<Command, { type: "HostSetRules" }>; timeoutMs?: number } = {}): Promise<void> {
+  const timeoutMs = o.timeoutMs ?? 10_000;
+  const [host, ...rest] = t.players;
+  if (!host) throw new Error("no players");
+  if (o.rules) {
+    const a = await withTimeout(host.send(o.rules).ack, timeoutMs, "HostSetRules");
+    if (!a.ok) throw new Error(`HostSetRules: ${a.error.code} ${a.error.msg}`);
+  }
+  for (const b of rest) {
+    const a = await withTimeout(b.send({ type: "SetReady", ready: true }).ack, timeoutMs, `${b.name} SetReady`);
+    if (!a.ok) throw new Error(`${b.name} SetReady: ${a.error.code}`);
+  }
+  const a = await withTimeout(host.send({ type: "HostStart" }).ack, timeoutMs, "HostStart");
+  if (!a.ok) throw new Error(`HostStart: ${a.error.code} ${a.error.msg}`);
+  await waitForPhase(t.all, (p) => p.t !== "lobby", timeoutMs);
+}
+
+/** Waits until every watcher's state is in a phase that matches (a phase name or a test). */
+export async function waitForPhase(watchers: Watcher[], phase: Phase["t"] | ((p: Phase) => boolean), timeoutMs = 10_000): Promise<void> {
+  const test = typeof phase === "string" ? (p: Phase) => p.t === phase : phase;
+  await waitFor(() => watchers.every((w) => w.t.state !== null && test(w.t.state.phase)), timeoutMs, `phase ${String(phase)}`);
+}
+
+/**
+ * Resolves with the first event of kind `e` (and matching `pred`) this watcher applies
+ * after the call.
+ */
+export function waitForEvent<K extends GameEvent["e"]>(
+  w: Watcher,
+  e: K,
+  pred: (ev: Extract<GameEvent, { e: K }>) => boolean = () => true,
+  timeoutMs = 10_000,
+): Promise<Extract<GameEvent, { e: K }>> {
+  let unsub = () => {};
+  const found = new Promise<Extract<GameEvent, { e: K }>>((resolve) => {
+    unsub = w.t.onState((_s, info) => {
+      const hit = info.events?.find((x): x is Extract<GameEvent, { e: K }> => x.e === e && pred(x as Extract<GameEvent, { e: K }>));
+      if (hit) resolve(hit);
+    });
+  });
+  return withTimeout(found, timeoutMs, `${w.name} event ${e}`).finally(() => unsub());
+}
+
+/**
+ * Sends each [bot, cmd] back to back in one tick (no await in between), so the server
+ * gets them before any of the senders sees a result. Resolves with the acks in order.
+ */
+export function sendTogether(sends: Array<[Bot, Command]>, timeoutMs = 10_000): Promise<AckMsg[]> {
+  const pending = sends.map(([b, cmd]) => ({ b, cmd, ack: b.send(cmd).ack }));
+  return Promise.all(pending.map((p) => withTimeout(p.ack, timeoutMs, `${p.b.name} ${p.cmd.type}`)));
 }
 
 export interface QuietOptions {

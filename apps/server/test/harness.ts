@@ -2,7 +2,7 @@
 // (tsx src/main.ts) for kill -9 tests, with a fixed data dir and secret key.
 import { matchMaker } from "@colyseus/core";
 import { Client, type Room } from "@colyseus/sdk";
-import { ENGINE_VERSION, fold, initialState, type Command, type GameEvent, type GameState, type ToyConfig } from "@game/engine";
+import { ENGINE_VERSION, fold, initialState, type Command, type GameEvent, type GameState, type InitConfig } from "@game/engine";
 import Database from "better-sqlite3";
 import { PROTOCOL_VERSION, type CreateRoomRes, type JoinSeatRes, type ServerPayloads, type SpectateRes } from "@game/protocol";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -13,7 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { startServer } from "../src/app";
 import { loadConfig, parseSecretKey, type Config } from "../src/config";
-import type { RuntimeHooks } from "../src/runtime/ports";
+import type { MonotonicClock, RuntimeHooks, Scheduler, TimerHandle } from "../src/runtime/ports";
 import type { RuntimeLimits } from "../src/runtime/RoomRuntime";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -49,7 +49,48 @@ export function freePort(): Promise<number> {
 export interface BootExtra {
   hooks?: RuntimeHooks;
   limits?: Partial<RuntimeLimits>;
+  clock?: MonotonicClock;
+  scheduler?: Scheduler;
 }
+
+/**
+ * Real time plus a jump the test controls, for the in-process server. Timers are polled
+ * every few ms, so advance() fires what fell due; hold() keeps due timers from firing
+ * (a message can then arrive after a deadline but before its Timeout runs).
+ */
+export function warpClock() {
+  let offset = 0;
+  let held = false;
+  let next = 1;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  const clock: MonotonicClock = { mono: () => performance.now() + offset, wall: () => Date.now() + offset };
+  const poll = setInterval(() => {
+    if (held) return;
+    const now = clock.mono();
+    const due = [...timers.entries()].filter(([, t]) => t.at <= now).sort((a, b) => a[1].at - b[1].at || a[0] - b[0]);
+    for (const [id, t] of due) {
+      if (!timers.delete(id)) continue;
+      t.fn();
+    }
+  }, 5);
+  poll.unref();
+  const scheduler: Scheduler = {
+    at(monoMs, fn): TimerHandle {
+      const id = next++;
+      timers.set(id, { at: monoMs, fn });
+      return { id };
+    },
+    cancel: (h) => void timers.delete(h.id),
+  };
+  return {
+    clock,
+    scheduler,
+    advance: (ms: number) => void (offset += ms),
+    hold: (on: boolean) => void (held = on),
+    stop: () => clearInterval(poll),
+  };
+}
+export type Warp = ReturnType<typeof warpClock>;
 
 /** Real server in this process. */
 export async function boot(dataDir: string, port?: number, reconnectSeconds = 10, overrides: Partial<Config> = {}, extra: BootExtra = {}) {
@@ -179,6 +220,10 @@ export const rest = {
   rejoin: (base: string, code: string, body: { seatToken?: string; gameId?: string } = {}) =>
     post<{ code: string; gameId: string; status: string; seat?: number }>(base, `/rooms/${code}/rejoin`, body),
   spectate: (base: string, code: string) => post<SpectateRes>(base, `/rooms/${code}/spectate`),
+  result: async (base: string, code: string) => {
+    const res = await fetch(`${base}/rooms/${code}/result`);
+    return { status: res.status, body: (await res.json()) as unknown };
+  },
 };
 
 // ---------- raw socket player ----------
@@ -285,7 +330,7 @@ export function readRejected(dataDir: string, gameId: string): Array<{ cmdId: st
 /** The server state rebuilt from the journal on disk: an oracle that does not trust the server's memory. */
 export function journalState(dataDir: string, gameId: string): { state: GameState; seq: number } {
   const configJson = readOnly(dataDir, (db) => (db.prepare("select config_json as c from rooms where game_id = ?").get(gameId) as { c: string }).c);
-  let state = initialState(JSON.parse(configJson) as ToyConfig);
+  let state = initialState(JSON.parse(configJson) as InitConfig);
   let seq = 0;
   for (const row of readJournal(dataDir, gameId)) {
     if (row.seq !== seq + 1) throw new Error(`journal gap at ${row.seq}`);

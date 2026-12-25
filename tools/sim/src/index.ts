@@ -1,2 +1,2 @@
-// Shell package. Filled in at its stage (see docs/INFRASTRUCTURE_PLAN.md §13).
-export {};
+// Seeded game simulator. Stage 2: the invariant run (docs/stage2-design.md §11.4).
+export * from "./invariants";

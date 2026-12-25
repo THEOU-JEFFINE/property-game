@@ -3,12 +3,24 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Seeded game simulator (Stage 3)",
-  "exports": { ".": "./src/index.ts" },
+  "description": "Seeded game simulator: the Stage 2 invariant run",
+  "exports": {
+    ".": "./src/index.ts"
+  },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run --passWithNoTests",
+    "invariants": "tsx src/cli.ts",
+    "invariants:10k": "tsx src/shards.ts"
   },
-  "dependencies": {"@game/engine":"workspace:*","@game/bots":"workspace:*"},
-  "devDependencies": { "@game/config": "workspace:*" }
+  "dependencies": {
+    "@game/engine": "workspace:*",
+    "@game/bots": "workspace:*",
+    "@game/content": "workspace:*"
+  },
+  "devDependencies": {
+    "@game/config": "workspace:*",
+    "fast-check": "5.0.1",
+    "tsx": "4.23.16"
+  }
 }

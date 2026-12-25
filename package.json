@@ -11,8 +11,11 @@
     "test": "turbo run test",
     "lint": "eslint .",
     "check:denylist": "node scripts/check-denylist.mjs",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
+    "phases": "node scripts/phase-diagram.mjs",
+    "check:phases": "node scripts/phase-diagram.mjs --check",
     "e2e": "playwright test",
-    "ci": "pnpm check:denylist && pnpm lint && pnpm typecheck && pnpm test && pnpm build"
+    "ci": "pnpm check:denylist && pnpm lint && pnpm check:boundaries && pnpm check:phases && pnpm typecheck && pnpm test && pnpm build"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

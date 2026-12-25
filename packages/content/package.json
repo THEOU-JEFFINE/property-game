@@ -3,12 +3,12 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Boards, decks, themes as data + originality denylist",
+  "description": "Boards, decks, themes and rules presets as data, with zod and semantic checks",
   "exports": { ".": "./src/index.ts" },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run --passWithNoTests"
   },
-  "dependencies": {"@game/engine":"workspace:*"},
+  "dependencies": { "@game/engine": "workspace:*", "@game/protocol": "workspace:*", "zod": "4.6.7" },
   "devDependencies": { "@game/config": "workspace:*" }
 }

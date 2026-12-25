@@ -1,11 +1,10 @@
-/** Bumped on any breaking wire change. v1 was the Stage 0 echo protocol. */
-export const PROTOCOL_VERSION = 2;
+/** Bumped on any breaking wire change. v1 Stage 0 echo, v2 Stage 1 toy game, v3 Stage 2 rules engine. */
+export const PROTOCOL_VERSION = 3;
 
-/**
- * Plan §10: server and client accept N and N-1. v1 carried no game, so Stage 1
- * accepts only v2; from v3 on this becomes [N-1, N].
- */
-export const SUPPORTED_PROTOCOL_VERSIONS: readonly number[] = [2];
+/** First protocol of the rules engine. v1 and v2 spoke for other games and are never accepted. */
+export const MIN_COMPATIBLE_PROTOCOL = 3;
+/** Plan §10: server and client accept N and N-1, never below MIN_COMPATIBLE_PROTOCOL. */
+export const SUPPORTED_PROTOCOL_VERSIONS: readonly number[] = [PROTOCOL_VERSION - 1, PROTOCOL_VERSION].filter((v) => v >= MIN_COMPATIBLE_PROTOCOL);
 export const isSupportedProtocol = (v: number): boolean => SUPPORTED_PROTOCOL_VERSIONS.includes(v);
 
 /** Largest inbound message (client to server), in bytes. Also the ws maxPayload. */

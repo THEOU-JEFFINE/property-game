@@ -1,19 +1,21 @@
 // Regression tests for the Stage 1 review findings (docs/adr/0003, "Review fixes").
+import { boardSel, nextTimer } from "@game/engine";
 import { Close, Limits } from "@game/protocol";
 import { describe, expect, it } from "vitest";
 import { RegistryFullError, RoomRegistry } from "../../src/rooms/registry";
 import { ClaimSeatError, RoomRuntime } from "../../src/runtime/RoomRuntime";
-import { ackFor, cmd, eventsOf, evNames, makeWorld, newGame, player, restartWorld, spectator, startGame } from "./world";
+import { ackFor, cmd, eventsOf, legalAt, makeWorld, newGame, ok, playUntil, player, restartWorld, spectator, startGame, stateOf } from "./world";
 
-const timeLeft = (rt: RoomRuntime) => rt.debugState().state.timer!.dueAt - rt.roomNow();
+/** Time left on the turn deadline. */
+const timeLeft = (rt: RoomRuntime) => stateOf(rt).turn.deadlineAt! - rt.roomNow();
 
 describe("review fixes: failed system commands", () => {
   it("a Timeout whose commit fails is retried with backoff, not in a hot loop", async () => {
     const w = makeWorld();
-    const { rt, tokens } = await newGame(w, 2, { turnMs: 30_000 });
+    const { rt, tokens } = await newGame(w, 2);
     const [p0] = startGame(rt, tokens);
     w.db.failCommits = true;
-    w.sched.advance(30_001);
+    w.sched.advance(nextTimer(stateOf(rt))!.dueAt - rt.roomNow() + 1);
     expect(w.db.failedCommits).toBe(1);
     // 1 s, 2 s, 4 s, 8 s, 16 s, then every 30 s.
     w.sched.advance(60_000);
@@ -24,15 +26,16 @@ describe("review fixes: failed system commands", () => {
 
     w.db.failCommits = false;
     w.sched.advance(30_000);
-    expect(eventsOf(p0!).filter((e) => e.e === "TurnEnded")).toEqual([{ e: "TurnEnded", seat: 0, reason: "timeout" }]);
+    const autos = eventsOf(p0!).filter((e) => e.e === "AutoAction");
+    expect(autos[0]).toMatchObject({ action: "Roll", afkStrikes: 1 });
   });
 
-  it("a failed Unsuspend is retried, so a returning player un-pauses the game", async () => {
+  it("a failed resume is retried, so a returning player un-pauses the game", async () => {
     const w = makeWorld();
-    const { rt, tokens } = await newGame(w, 2, { turnMs: 30_000 });
+    const { rt, tokens } = await newGame(w, 2);
     const conns = startGame(rt, tokens);
     for (const c of conns) rt.drop(c);
-    w.sched.advance(Limits.NO_HUMANS_SUSPEND_MS);
+    w.sched.advance(Limits.DISCONNECT_GRACE_MS + stateOf(rt).rules.afk.noHumansSuspendMs);
     expect(rt.status).toBe("suspended");
 
     w.db.failCommits = true;
@@ -42,32 +45,35 @@ describe("review fixes: failed system commands", () => {
     w.sched.advance(1_000);
     expect(rt.debugState().state.pause).toBeNull();
     expect(rt.status).toBe("active");
-    expect(rt.debugState().state.seats[0]!.connected).toBe(true);
-    const id = cmd(rt, back, { type: "Draw" });
+    expect(stateOf(rt).players[0]!.conn.connected).toBe(true);
+    const id = cmd(rt, back, { type: "VoteEndGame", yes: true });
     expect(ackFor(back, id)).toMatchObject({ ok: true });
   });
 
   it("a failed grace disconnect is retried and voids the seat's trades", async () => {
     const w = makeWorld();
-    const { rt, tokens } = await newGame(w, 2, { turnMs: 600_000 });
-    const [p0, p1] = startGame(rt, tokens);
-    cmd(rt, p0!, { type: "ProposeTrade", to: 1, offer: 0, ask: 1 });
-    rt.leave(p1!);
+    const { rt, tokens } = await newGame(w, 2);
+    const conns = startGame(rt, tokens);
+    const s = playUntil(w, rt, conns, (st) => Object.values(st.properties).some((p) => p.owner !== null));
+    const owner = Object.values(s.properties).find((p) => p.owner !== null)!.owner!;
+    const ownerSeat = boardSel.findPlayer(s, owner)!.seat;
+    ok(rt, conns[1 - ownerSeat]!, legalAt(rt, 1 - ownerSeat).find((c) => c.type === "ProposeTrade")!);
+    expect(Object.keys(stateOf(rt).trades)).toHaveLength(1);
+    rt.leave(conns[ownerSeat]!);
     w.db.failCommits = true;
     w.sched.advance(Limits.DISCONNECT_GRACE_MS);
-    expect(rt.debugState().state.seats[1]!.connected).toBe(true);
+    expect(boardSel.findPlayer(stateOf(rt), owner)!.conn.connected).toBe(true);
     w.db.failCommits = false;
     w.sched.advance(1_000);
-    expect(rt.debugState().state.seats[1]!.connected).toBe(false);
-    expect(rt.debugState().state.trades).toEqual({});
-    expect(evNames(p0!).slice(-2)).toEqual(["ConnectionChanged", "TradeResolved"]);
+    expect(boardSel.findPlayer(stateOf(rt), owner)!.conn.connected).toBe(false);
+    expect(stateOf(rt).trades).toEqual({});
   });
 
   it("a failed restore rebase keeps the overdue timer off until the rebase is written", async () => {
     const w = makeWorld();
-    const { rt, tokens, gameId } = await newGame(w, 2, { turnMs: 30_000 });
+    const { rt, tokens, gameId } = await newGame(w, 2);
     startGame(rt, tokens);
-    const due = rt.debugState().state.timer!.dueAt;
+    const due = nextTimer(stateOf(rt))!.dueAt;
     w.clock.monoNow += 60_000; // down for longer than the turn
     w.clock.wallNow += 60_000;
 
@@ -82,20 +88,19 @@ describe("review fixes: failed system commands", () => {
     expect(rt2.seq).toBe(seq + 1);
     const row = w.db.journal.get(gameId)!.at(-1)!;
     expect(JSON.parse(row.cmdJson)).toMatchObject({ type: "RebaseTimers" });
-    expect(rt2.debugState().state.timer!.dueAt).toBeGreaterThan(due);
+    expect(nextTimer(stateOf(rt2))!.dueAt).toBeGreaterThan(due);
     expect(timeLeft(rt2)).toBeGreaterThan(Limits.REBASE_GRACE_MS - 2_000);
   });
 });
 
 describe("review fixes: downtime", () => {
-  it("dispose records the unload time even right after a turn-end snapshot", async () => {
-    for (const extraDraw of [false, true]) {
+  it("dispose records the unload time even right after a turn-start snapshot", async () => {
+    for (const extraCmd of [false, true]) {
       const w = makeWorld({ heartbeatMs: 1e9 }); // isolate dispose from the heartbeat
-      const { rt, tokens, gameId } = await newGame(w, 2, { turnMs: 30_000 });
-      const [p0, p1] = startGame(rt, tokens);
-      cmd(rt, p0!, { type: "EndTurn", stepId: rt.debugState().state.stepId });
-      if (extraDraw) cmd(rt, p1!, { type: "Draw" });
-      w.sched.advance(25_000);
+      const { rt, tokens, gameId } = await newGame(w, 2);
+      const [, p1] = startGame(rt, tokens); // HostStart has a TurnStarted: snapshot
+      if (extraCmd) ok(rt, p1!, { type: "VoteEndGame", yes: true });
+      w.sched.advance(timeLeft(rt) - 5_000);
       rt.dispose();
       w.clock.monoNow += 1_000;
       w.clock.wallNow += 1_000;
@@ -107,10 +112,9 @@ describe("review fixes: downtime", () => {
 
   it("after a crash, downtime is measured from the last heartbeat, not the last event", async () => {
     const w = makeWorld();
-    const { rt, tokens, gameId } = await newGame(w, 2, { turnMs: 60_000 });
-    const [p0] = startGame(rt, tokens);
-    cmd(rt, p0!, { type: "Roll", stepId: rt.debugState().state.stepId });
-    w.sched.advance(58_000); // 2 s left, then kill -9 (no dispose)
+    const { rt, tokens, gameId } = await newGame(w, 2);
+    startGame(rt, tokens);
+    w.sched.advance(timeLeft(rt) - 2_000); // 2 s left, then kill -9 (no dispose)
     w.clock.monoNow += 2_000;
     w.clock.wallNow += 2_000;
     const rt2 = RoomRuntime.restore(restartWorld(w).deps, gameId);
@@ -129,7 +133,7 @@ describe("review fixes: seat claims", () => {
     const b = await rt.claimSeat("carol", key);
     expect(b.seat).toBe(a.seat);
     expect(b.seatToken).not.toBe(a.seatToken);
-    expect(rt.debugState().state.seats).toHaveLength(2);
+    expect(stateOf(rt).players).toHaveLength(2);
     expect(rt.seatForToken(a.seatToken)).toBeNull();
     expect(rt.seatForToken(b.seatToken)).toBe(a.seat);
     // The new token survives a restart.
@@ -154,7 +158,8 @@ describe("review fixes: seat claims", () => {
     expect(rt.seatForToken(seatToken)).toBeNull();
     expect(rt.seatForToken(again!.seatToken)).toBe(0);
     expect(await rt.reclaim("some-other-key-cccccccccccc")).toBeNull();
-    startGame(rt, [again!.seatToken]);
+    const second = await rt.claimSeat("second");
+    startGame(rt, [again!.seatToken, second.seatToken]);
     await expect(rt.claimSeat("late")).rejects.toBeInstanceOf(ClaimSeatError);
   });
 });
@@ -210,6 +215,7 @@ describe("review fixes: abuse limits", () => {
     const c = w.db.getRoom(rt.gameId)!.seedCommitment!;
     expect(c).toMatch(/^[0-9a-f]{64}$/);
     expect(s.last("welcome")!.seedCommitment).toBe(c);
+    expect(stateOf(rt).seedCommitment).toBe(c);
     const rt2 = RoomRuntime.restore(restartWorld(w).deps, rt.gameId);
     expect(spectator(rt2).last("welcome")!.seedCommitment).toBe(c);
   });

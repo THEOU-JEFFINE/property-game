@@ -21,6 +21,15 @@ export class NoRoomError extends RestError {
   }
 }
 
+/** 410 GAME_ENDED: the game with this code is over. RestClient.result(code) has the outcome. */
+export class GameEndedError extends RestError {
+  constructor(readonly roomCode: string) {
+    super(410, "GAME_ENDED", `room ${roomCode}`);
+    this.message = `The game in room ${roomCode} has ended`;
+    this.name = "GameEndedError";
+  }
+}
+
 export class OutboxFullError extends Error {
   constructor() {
     super("Too many unsent commands; wait for the connection to recover");

@@ -3,7 +3,7 @@
 // and the Stage 0 hardening.
 import { matchMaker } from "@colyseus/core";
 import { Client } from "@colyseus/sdk";
-import { Close } from "@game/protocol";
+import { Close, PROTOCOL_VERSION } from "@game/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import { boot, fixedDataDir, rawJoin, rest, sleep, spawnServer, tempDataDir, until, type Booted, type ChildServer } from "./harness";
 
@@ -53,17 +53,26 @@ describe("REST", () => {
     const broken = await fetch(`${srv.http}/rooms`, { method: "POST", headers: { "content-type": "application/json" }, body: "{nope" });
     expect(broken.status).toBe(400);
 
-    // Seats close at start.
+    // A locked lobby refuses seats with 409 ROOM_LOCKED; a bad nickname is 400.
     const host = track(await rawJoin(srv.ws, code));
     await host.hello({ seatToken });
-    expect(await host.cmd({ type: "Start" })).toMatchObject({ ok: true });
+    expect(await host.cmd({ type: "HostLock", locked: true })).toMatchObject({ ok: true });
+    expect(await rest.seat(srv.http, code)).toMatchObject({ status: 409, body: { error: "ROOM_LOCKED" } });
+    expect(await host.cmd({ type: "HostLock", locked: false })).toMatchObject({ ok: true });
+    expect((await rest.seat(srv.http, code, "x".repeat(30))).status).toBe(400);
+
+    // Seats close at start.
+    const bo = track(await rawJoin(srv.ws, code));
+    await bo.hello({ seatToken: seat.body.seatToken });
+    expect(await bo.cmd({ type: "SetReady", ready: true })).toMatchObject({ ok: true });
+    expect(await host.cmd({ type: "HostStart" })).toMatchObject({ ok: true });
     expect(await rest.seat(srv.http, code)).toMatchObject({ status: 409, body: { error: "GAME_STARTED" } });
     expect(srv.persistence.getRoom(gameId)!.status).toBe("active");
   });
 });
 
 describe("GameRoom over the network", () => {
-  it("hello gets a welcome; a command gets its ev before its ack; private cards stay private", async () => {
+  it("hello gets a welcome; a command gets its ev before its ack (and only the sender's ack)", async () => {
     srv = await boot(tempDataDir());
     const { code, seatToken, gameId } = (await rest.create(srv.http)).body;
     const t1 = (await rest.seat(srv.http, code)).body.seatToken;
@@ -71,24 +80,23 @@ describe("GameRoom over the network", () => {
     const p1 = track(await rawJoin(srv.ws, code));
     const spec = track(await rawJoin(srv.ws, code));
     const w0 = await p0.hello({ seatToken });
-    expect(w0).toMatchObject({ you: { kind: "player", seat: 0, isHost: true }, gameId, code, seq: 2, snapshot: expect.any(Object) });
+    expect(w0).toMatchObject({ you: { kind: "player", seat: 0, playerId: expect.any(String), isHost: true }, gameId, code, seq: 2, snapshot: expect.any(Object) });
+    expect(w0.seedCommitment).toBe(srv.persistence.getRoom(gameId)!.seedCommitment);
     await p1.hello({ seatToken: t1 }, { lastSeq: 1 });
     const ws = await spec.hello({ spectatorTicket: (await rest.spectate(srv.http, code)).body.ticket });
     expect(ws.you).toEqual({ kind: "spectator" });
 
-    await until(() => srv!.registry.byCode(code)!.debugState().state.seats.every((s) => s.connected), 3000, "both connected");
-    expect(await p0.cmd({ type: "Start" })).toMatchObject({ ok: true });
-    const ack = await p1.cmd({ type: "Draw" });
+    await until(() => srv!.registry.byCode(code)!.debugState().state.players.every((p) => p.conn.connected), 3000, "both connected");
+    const ack = await p1.cmd({ type: "SetReady", ready: true });
     expect(ack).toMatchObject({ ok: true });
     const seq = (ack as { seq: number }).seq;
     const iEv = p1.got.findIndex((g) => g.type === "ev" && g.msg.seq === seq);
     const iAck = p1.got.findIndex((g) => g.type === "ack" && g.msg.cmdId === ack.cmdId);
     expect(iEv).toBeGreaterThanOrEqual(0);
     expect(iAck).toBeGreaterThan(iEv);
-    const card = (m: { events: Array<{ e: string; card?: unknown }> }) => m.events.find((e) => e.e === "CardDrawn")?.card;
-    expect(card(p1.of("ev").find((e) => e.seq === seq)!)).toEqual(expect.any(Number));
-    expect(card(await p0.find("ev", (e) => e.seq === seq))).toBeNull();
-    expect(card(await spec.find("ev", (e) => e.seq === seq))).toBeNull();
+    expect((await spec.find("ev", (e) => e.seq === seq)).events).toEqual([{ e: "ReadyChanged", player: w0.you.kind === "player" ? expect.any(String) : "", ready: true }]);
+    expect((await p0.find("ev", (e) => e.seq === seq)).cause).toEqual({ cmdId: ack.cmdId, by: 1 });
+    expect(p0.of("ack").some((a) => a.cmdId === ack.cmdId)).toBe(false);
 
     // Ping is answered with the room clock.
     p1.room.send("ping", { t0: 42 });
@@ -106,9 +114,9 @@ describe("GameRoom over the network", () => {
     expect(a.of("notice")).toContainEqual({ kind: "superseded" });
     // The old tab trying again is refused.
     const a2 = track(await rawJoin(srv.ws, code));
-    a2.room.send("hello", { protocolVersion: 2, engineVersion: 1, clientId: "tab-a-net-1", seatToken });
+    a2.room.send("hello", { protocolVersion: PROTOCOL_VERSION, engineVersion: 2, clientId: "tab-a-net-1", seatToken });
     expect(await a2.left).toBe(Close.Superseded);
-    expect(await b.cmd({ type: "Draw" })).toMatchObject({ ok: false, error: { code: "ILLEGAL_PHASE" } });
+    expect(await b.cmd({ type: "Roll", stepId: 0 })).toMatchObject({ ok: false, error: { code: "ILLEGAL_PHASE" } });
   });
 
   it("spectator cmd closes the socket with 4104", async () => {
@@ -116,7 +124,7 @@ describe("GameRoom over the network", () => {
     const { code } = (await rest.create(srv.http)).body;
     const s = track(await rawJoin(srv.ws, code));
     await s.hello({ spectatorTicket: (await rest.spectate(srv.http, code)).body.ticket });
-    s.room.send("cmd", { cmdId: "spectator-net-1", cmd: { type: "Draw" } });
+    s.room.send("cmd", { cmdId: "spectator-net-1", cmd: { type: "SetReady", ready: true } });
     expect(await s.left).toBe(Close.PolicyViolation);
     expect(s.of("ack")).toEqual([]);
   });
@@ -127,7 +135,7 @@ describe("GameRoom over the network", () => {
     const p = track(await rawJoin(srv.ws, code));
     p.room.reconnection.minUptime = 0;
     await p.hello({ seatToken });
-    await until(() => srv!.registry.byCode(code)!.debugState().state.seats[0]!.connected, 3000, "connected");
+    await until(() => srv!.registry.byCode(code)!.debugState().state.players[0]!.conn.connected, 3000, "connected");
     const seq = srv.registry.byCode(code)!.seq;
     const { cutSocket } = await import("./harness");
     const reconnected = new Promise<void>((r) => p.room.onReconnect(() => r()));
@@ -135,7 +143,7 @@ describe("GameRoom over the network", () => {
     await reconnected;
     const w = await p.hello({ seatToken }, { lastSeq: seq });
     expect(w.events).toEqual([]);
-    expect(srv.registry.byCode(code)!.debugState().state.seats[0]!.connected).toBe(true);
+    expect(srv.registry.byCode(code)!.debugState().state.players[0]!.conn.connected).toBe(true);
   });
 });
 
@@ -144,15 +152,20 @@ describe("restarts", () => {
     const dir = tempDataDir();
     srv = await boot(dir);
     const { code, seatToken, gameId } = (await rest.create(srv.http)).body;
+    const other = (await rest.seat(srv.http, code)).body.seatToken;
     const p = await rawJoin(srv.ws, code);
+    const p2 = await rawJoin(srv.ws, code);
     await p.hello({ seatToken });
-    expect(await p.cmd({ type: "Start" })).toMatchObject({ ok: true });
+    await p2.hello({ seatToken: other });
+    expect(await p2.cmd({ type: "SetReady", ready: true })).toMatchObject({ ok: true });
+    expect(await p.cmd({ type: "HostStart" })).toMatchObject({ ok: true });
     const seq = srv.registry.byCode(code)!.seq;
     const port = srv.port;
     const stopping = srv.stop(5);
     srv = null;
     await stopping;
     expect(await p.left).toBe(Close.ServerShutdown);
+    await p2.left;
     expect(p.of("notice")).toContainEqual({ kind: "restarting", etaSec: 5 });
 
     srv = await boot(dir, port);
@@ -177,7 +190,7 @@ describe("restarts", () => {
     rooms.push(s.room);
     const w = await s.hello({ spectatorTicket: (await rest.spectate(child.http, code)).body.ticket });
     expect(w.seq).toBe(2);
-    expect((w.snapshot as { seats: unknown[] }).seats).toHaveLength(2);
+    expect((w.snapshot as { players: unknown[] }).players).toHaveLength(2);
     await s.room.leave().catch(() => {});
     rooms.length = 0;
   }, 60_000);
@@ -303,7 +316,7 @@ describe("server hardening", () => {
     const s1 = await post(`/rooms/${a.body.code}/seats`, { nickname: "p", claimKey: "seat-key-bbbbbbbbbbbbbbbbbbbb" });
     const s2 = await post(`/rooms/${a.body.code}/seats`, { nickname: "p", claimKey: "seat-key-bbbbbbbbbbbbbbbbbbbb" });
     expect(s2.body.seat).toBe(s1.body.seat);
-    expect(srv.registry.byCode(a.body.code)!.debugState().state.seats).toHaveLength(2);
+    expect(srv.registry.byCode(a.body.code)!.debugState().state.players).toHaveLength(2);
   });
 
   it("rooms are not restored past MAX_LIVE_ROOMS", async () => {
@@ -323,7 +336,7 @@ describe("server hardening", () => {
     const { code, seatToken } = (await rest.create(srv.http)).body;
     const p = await rawJoin(srv.ws, code);
     await p.hello({ seatToken });
-    p.room.send("cmd", { cmdId: "big-frame-1", cmd: { type: "Draw" }, pad: "x".repeat(20_000) });
+    p.room.send("cmd", { cmdId: "big-frame-1", cmd: { type: "SetReady", ready: true }, pad: "x".repeat(20_000) });
     expect(await p.left).toBe(1009);
     await sleep(50);
   });

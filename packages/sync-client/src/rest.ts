@@ -1,5 +1,6 @@
 import {
   CreateRoomRes,
+  GameResultRes,
   JoinSeatRes,
   RejoinRes,
   RestError as RestErrorBody,
@@ -8,7 +9,7 @@ import {
   type JoinSeatReq,
   type RejoinReq,
 } from "@game/protocol";
-import { NoRoomError, RestError } from "./errors";
+import { GameEndedError, NoRoomError, RestError } from "./errors";
 import { randomId } from "./ids";
 
 type Fetch = typeof globalThis.fetch;
@@ -54,18 +55,28 @@ export class RestClient {
     return this.post(`/rooms/${encodeURIComponent(code)}/spectate`, undefined, SpectateRes, code);
   }
 
-  private async post<T>(path: string, body: unknown, schema: Parser<T>, code?: string): Promise<T> {
+  /** Outcome of a finished game. NoRoomError if there is none (yet). */
+  result(code: string): Promise<GameResultRes> {
+    return this.call(`/rooms/${encodeURIComponent(code)}/result`, { method: "GET", credentials: "omit" }, GameResultRes, code);
+  }
+
+  private post<T>(path: string, body: unknown, schema: Parser<T>, code?: string): Promise<T> {
     const init: RequestInit = { method: "POST", credentials: "omit" };
     if (body !== undefined) {
       init.headers = { "content-type": "application/json" };
       init.body = JSON.stringify(body);
     }
+    return this.call(path, init, schema, code);
+  }
+
+  private async call<T>(path: string, init: RequestInit, schema: Parser<T>, code?: string): Promise<T> {
     const res = await this.fetchImpl(`${this.api.replace(/\/+$/, "")}${path}`, init);
     const json: unknown = await res.json().catch(() => null);
     if (!res.ok) {
       const err = RestErrorBody.safeParse(json);
       const errCode = err.success ? err.data.error : "UNKNOWN";
       if (res.status === 404 && code !== undefined) throw new NoRoomError(code);
+      if (res.status === 410 && code !== undefined) throw new GameEndedError(code);
       throw new RestError(res.status, errCode, path);
     }
     return schema.parse(json);

@@ -6,6 +6,7 @@ import {
   RejoinReq,
   RoomCode,
   type CreateRoomRes,
+  type GameResultRes,
   type JoinSeatRes,
   type RejoinRes,
   type RestErrorCode,
@@ -86,7 +87,7 @@ const fail = (res: Response, status: number, error: RestErrorCode) => void res.s
 
 export function mountRoutes(app: Application, cfg: Config, registry: RoomRegistry, log: Logger, startedAt: number) {
   const perMin = (n: number) => new RateLimiter(n * cfg.restLimitScale, (n * cfg.restLimitScale) / 60);
-  const limits = { create: perMin(5), join: perMin(20), rejoin: perMin(30), spectate: perMin(20) };
+  const limits = { create: perMin(5), join: perMin(20), rejoin: perMin(30), spectate: perMin(20), result: perMin(30) };
   // Whole server, all IPs together: a ceiling on new rooms (and DB rows) per minute.
   const createAll = perMin(60);
   const json = express.json({ limit: "4kb" });
@@ -139,7 +140,6 @@ export function mountRoutes(app: Application, cfg: Config, registry: RoomRegistr
             gameId: randomUUID(),
             code: newRoomCode(),
             hostName: body.data.nickname,
-            config: { turnMs: cfg.turnMs },
             ...(claimKey ? { claimKey } : {}),
           });
         } catch (err) {
@@ -187,7 +187,13 @@ export function mountRoutes(app: Application, cfg: Config, registry: RoomRegistr
       if (!code.success) return fail(res, 404, "NO_ROOM");
       if (!body.success) return fail(res, 400, "BAD_REQUEST");
       const row = persistence.getLiveRoomByCode(code.data);
-      if (!row || (body.data.gameId !== undefined && body.data.gameId !== row.gameId)) return fail(res, 404, "NO_ROOM");
+      if (!row) {
+        // A finished game is not live: say so, so the client can show the result instead.
+        const done = persistence.getFinishedRoomByCode(code.data);
+        if (done && (body.data.gameId === undefined || body.data.gameId === done.gameId)) return fail(res, 410, "GAME_ENDED");
+        return fail(res, 404, "NO_ROOM");
+      }
+      if (body.data.gameId !== undefined && body.data.gameId !== row.gameId) return fail(res, 404, "NO_ROOM");
       const rt = await registry.ensureRoom(code.data);
       if (!rt || rt.gameId !== row.gameId) return fail(res, 404, "NO_ROOM");
       let seat: number | undefined;
@@ -198,6 +204,40 @@ export function mountRoutes(app: Application, cfg: Config, registry: RoomRegistr
       }
       const out: RejoinRes = { code: code.data, gameId: rt.gameId, status: rt.status };
       if (seat !== undefined) out.seat = seat;
+      res.json(out);
+    }),
+  );
+
+  /** Read-only outcome of a finished game (the game-over screen after a reload). */
+  app.get(
+    "/rooms/:code/result",
+    safe(log, async (req, res) => {
+      if (!isOriginAllowed(cfg, req.headers.origin)) return fail(res, 403, "ORIGIN");
+      if (!limits.result.take(clientIp(req, cfg.clientIpHeader))) return fail(res, 429, "RATE_LIMITED");
+      const code = RoomCode.safeParse(req.params.code);
+      if (!code.success) return fail(res, 404, "NO_ROOM");
+      const room = persistence.getFinishedRoomByCode(code.data);
+      const result = room ? persistence.gameResult(room.gameId) : null;
+      if (!room || !result) return fail(res, 404, "NO_ROOM");
+      const winners = new Set(JSON.parse(result.winnersJson) as string[]);
+      const worths = JSON.parse(result.netWorthsJson) as Record<string, number>;
+      const out: GameResultRes = {
+        code: room.code,
+        gameId: room.gameId,
+        finishedAt: result.finishedAt,
+        reason: result.reason,
+        rounds: result.rounds,
+        durationS: result.durationS,
+        seedCommitment: room.seedCommitment,
+        seedReveal: room.seedReveal,
+        players: persistence.seats(room.gameId).map((s) => ({
+          seat: s.seat,
+          playerId: s.playerId,
+          name: s.displayName,
+          netWorth: worths[s.playerId] ?? 0,
+          winner: winners.has(s.playerId),
+        })),
+      };
       res.json(out);
     }),
   );

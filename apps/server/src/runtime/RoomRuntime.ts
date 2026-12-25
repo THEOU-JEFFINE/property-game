@@ -1,10 +1,11 @@
-// Framework-free room (docs/stage1-design.md §6-11). No Colyseus import.
+// Framework-free room (docs/stage1-design.md §6-11, docs/stage2-design.md §10.2). No Colyseus import.
 // Every entry point except ping goes through one synchronous FIFO queue, so commands,
 // timers, presence changes and REST seat claims never interleave.
+import { contentPort } from "@game/content";
 import type { NewJournalRow, NewSeatRow } from "@game/db";
 import {
-  DEFAULT_CONFIG,
   ENGINE_VERSION,
+  boardSel,
   decide,
   fold,
   initialSecret,
@@ -15,13 +16,16 @@ import {
   redactFor,
   stateHash,
   type Command,
+  type ContentPort,
   type DecideInput,
   type GameEvent,
   type GameState,
+  type InitConfig,
+  type PlayerId,
   type RuleError,
+  type RulesChoice,
   type ServerSecret,
   type SystemCommand,
-  type ToyConfig,
   type Viewer,
 } from "@game/engine";
 import {
@@ -48,9 +52,9 @@ import {
   type You,
 } from "@game/protocol";
 import { randomUUID } from "node:crypto";
-import { newSeed, seedCommitment } from "../crypto/hmacRng";
+import { newSalt, newSeed, seedCommitment } from "../crypto/hmacRng";
 import { hashToken, matchTokenHash, newSeatToken } from "../crypto/tokens";
-import type { Conn, Log, MonotonicClock, Persistence, RngFactory, RuntimeHooks, Scheduler, SecretBox, TicketSigner, TimerHandle } from "./ports";
+import type { CommitExtra, Conn, Log, MonotonicClock, Persistence, RngFactory, RuntimeHooks, Scheduler, SecretBox, TicketSigner, TimerHandle } from "./ports";
 
 export interface RuntimeLimits {
   helloTimeoutMs: number;
@@ -65,7 +69,6 @@ export interface RuntimeLimits {
   rebaseGraceMs: number;
   disconnectGraceMs: number;
   restoreGraceMs: number;
-  noHumansSuspendMs: number;
   maxSpectators: number;
   ticketTtlMs: number;
   /** Backoff for re-running system duties after a failed commit: first delay, doubling to the cap. */
@@ -78,6 +81,8 @@ export interface RuntimeLimits {
   rejectBurst: number;
   /** Stored rejections kept per seat; older ones are pruned. */
   rejectedKeptPerSeat: number;
+  /** Fixed animation budget for the pacing floor (tests); null = the engine default. */
+  animBudgetMs: number | null;
 }
 
 export const DEFAULT_LIMITS: RuntimeLimits = {
@@ -93,7 +98,6 @@ export const DEFAULT_LIMITS: RuntimeLimits = {
   rebaseGraceMs: Limits.REBASE_GRACE_MS,
   disconnectGraceMs: Limits.DISCONNECT_GRACE_MS,
   restoreGraceMs: Limits.RESTORE_GRACE_MS,
-  noHumansSuspendMs: Limits.NO_HUMANS_SUSPEND_MS,
   maxSpectators: Limits.MAX_SPECTATORS,
   ticketTtlMs: 24 * 60 * 60_000,
   retryMinMs: 1_000,
@@ -102,6 +106,7 @@ export const DEFAULT_LIMITS: RuntimeLimits = {
   rejectRatePerSec: 2,
   rejectBurst: 20,
   rejectedKeptPerSeat: 256,
+  animBudgetMs: null,
 };
 
 export interface RuntimeDeps {
@@ -114,28 +119,35 @@ export interface RuntimeDeps {
   log: Log;
   hooks?: RuntimeHooks;
   limits?: Partial<RuntimeLimits>;
+  /** Boards and presets; @game/content by default. */
+  content?: ContentPort;
 }
 
 export interface CreateParams {
   gameId: string;
   code: string;
   hostName: string;
-  config?: Partial<Omit<ToyConfig, "gameId">>;
+  /** Default { preset: "auto" }; the host changes it with HostSetRules. */
+  rulesChoice?: RulesChoice;
   /** Client claim key for seat 0 (see ClaimKey). */
   claimKey?: string;
 }
 
-/** REST maps these to 409 / 503. */
+/** REST maps these to 400 / 409 / 503. */
 export class ClaimSeatError extends Error {
-  constructor(readonly code: "GAME_STARTED" | "ROOM_FULL" | "RETRY_LATER" | "BAD_REQUEST") {
+  constructor(readonly code: "GAME_STARTED" | "ROOM_FULL" | "ROOM_LOCKED" | "RETRY_LATER" | "BAD_REQUEST") {
     super(code);
     this.name = "ClaimSeatError";
   }
 }
 
-/** Sealed into journal rows and snapshots. */
+/** AddPlayer rejections as REST errors (stage2-design §10.2 item 3). */
+const claimErrorOf = (code: string): ClaimSeatError["code"] =>
+  code === "ILLEGAL_PHASE" ? "GAME_STARTED" : code === "LIMIT_REACHED" ? "ROOM_FULL" : code === "LOCKED" ? "ROOM_LOCKED" : "BAD_REQUEST";
+
+/** Sealed into journal rows and snapshots. engine.seedReveal holds seed and salt. */
 interface Envelope {
-  v: 1;
+  v: 2;
   rng: { seed: string; counter: number };
   engine: ServerSecret;
 }
@@ -146,7 +158,7 @@ interface RingEntry {
   cause?: Cause;
 }
 
-type Binding = { kind: "player"; seat: number; clientId: string } | { kind: "spectator" };
+type Binding = { kind: "player"; seat: number; playerId: PlayerId; clientId: string } | { kind: "spectator" };
 
 interface ConnInfo {
   conn: Conn;
@@ -169,7 +181,8 @@ type Outcome =
   | { kind: "rejected"; error: RuleError }
   | { kind: "noop" }
   | { kind: "failed" }
-  | { kind: "committed"; entry: RingEntry };
+  /** seatToken: a HostReissueSeat rotated a seat; it goes only in the sender's ack. */
+  | { kind: "committed"; entry: RingEntry; seatToken?: string; rotatedSeat?: number };
 
 const MAX_SUPERSEDED = 16;
 
@@ -196,20 +209,24 @@ export class RoomRuntime {
   private anchorWall: number;
   private anchorMono: number;
 
+  private readonly content: ContentPort;
   private seatHashes = new Map<number, Buffer>();
+  /** seat -> playerId, from the seat rows. A lobby kick deletes the seat. */
+  private seatPlayers = new Map<number, PlayerId>();
   private conns = new Map<string, ConnInfo>();
   private holders = new Map<number, SeatHolder>();
   private superseded = new Map<number, Set<string>>();
-  private buckets = new Map<number, { tokens: number; at: number }>();
-  private rejectBuckets = new Map<number, { tokens: number; at: number }>();
-  private dedupe = new Map<number, Map<string, DedupeHit>>();
+  // Keyed by playerId: a seat freed by a lobby kick may get a new player.
+  private buckets = new Map<string, { tokens: number; at: number }>();
+  private rejectBuckets = new Map<string, { tokens: number; at: number }>();
+  private dedupe = new Map<string, Map<string, DedupeHit>>();
 
   private engineTimer: TimerHandle | null = null;
   private graceTimers = new Map<number, TimerHandle>();
-  private noHumansTimer: TimerHandle | null = null;
+  /** Runs while the engine is in a noHumans pause; marks the room suspended (rules.afk.noHumansSuspendMs). */
+  private suspendTimer: TimerHandle | null = null;
   private heartbeatTimer: TimerHandle | null = null;
   private lastSnapshotSeq = 0;
-  private seedCommitment: string | null = null;
 
   // A failed system command is not retried on its own: reconcile() re-derives every duty.
   private retryTimer: TimerHandle | null = null;
@@ -238,30 +255,40 @@ export class RoomRuntime {
     this.anchorWall = init.anchorWall;
     this.anchorMono = deps.clock.mono();
     this.retryDelayMs = this.L.retryMinMs;
+    this.content = deps.content ?? contentPort;
   }
 
   // ---------- create and restore ----------
 
   /** Writes rooms, seat 0 and journal seq 1 in one transaction. Throws CodeTakenError on a code clash. */
   static create(deps: RuntimeDeps, p: CreateParams): { runtime: RoomRuntime; seatToken: string } {
-    const config: ToyConfig = { ...DEFAULT_CONFIG, ...p.config, gameId: p.gameId };
-    const start = initialState(config);
+    const content = deps.content ?? contentPort;
+    const rulesChoice = p.rulesChoice ?? { preset: "auto" };
+    const resolved = content.resolveRules(rulesChoice, 1);
+    if (!resolved.ok) throw new Error(`create failed: ${resolved.msg}`);
     const seed = newSeed();
-    const env0: Envelope = { v: 1, rng: { seed, counter: 0 }, engine: initialSecret() };
+    const salt = newSalt();
+    const commitment = seedCommitment(seed, salt);
+    const config: InitConfig = { gameId: p.gameId, seedCommitment: commitment, rulesChoice, rules: resolved.rules };
+    const start = initialState(config);
+    const env0: Envelope = { v: 2, rng: { seed, counter: 0 }, engine: initialSecret({ seedHex: seed, saltHex: salt }) };
     const now = Math.floor(deps.clock.wall());
     const rng = deps.rngFactory(seed, 0);
-    const cmd: SystemCommand = { type: "AddPlayer", name: p.hostName };
-    const r = decide(start, env0.engine, { actor: "system", cmd }, { now, rng });
-    if (!r.ok) throw new Error(`create failed: ${r.error.code}`);
-    const env: Envelope = { v: 1, rng: { seed, counter: rng.counter }, engine: r.secret };
+    const playerId = randomUUID();
+    const cmd: SystemCommand = { type: "AddPlayer", playerId, name: p.hostName };
+    const r = decide(start, env0.engine, { actor: "system", cmd }, { now, rng, content });
+    if (!r.ok) throw new Error(`create failed: ${r.error.code} ${r.error.msg}`);
+    const joined = r.events.find((e) => e.e === "PlayerJoined");
+    if (joined?.e !== "PlayerJoined") throw new Error("AddPlayer without PlayerJoined");
+    const seat = joined.player.seat;
+    const env: Envelope = { v: 2, rng: { seed, counter: rng.counter }, engine: r.secret };
     const seatToken = newSeatToken();
-    const commitment = seedCommitment(seed);
     deps.persistence.createRoom(
       {
         gameId: p.gameId,
         code: p.code,
         status: "lobby",
-        hostSeat: 0,
+        hostSeat: seat,
         engineVersion: ENGINE_VERSION,
         protocolVersion: PROTOCOL_VERSION,
         configJson: JSON.stringify(config),
@@ -271,8 +298,8 @@ export class RoomRuntime {
       },
       {
         gameId: p.gameId,
-        seat: 0,
-        playerId: randomUUID(),
+        seat,
+        playerId,
         displayName: p.hostName,
         tokenHash: hashToken(seatToken),
         kind: "human",
@@ -292,10 +319,9 @@ export class RoomRuntime {
     );
     const rt = new RoomRuntime(deps, { gameId: p.gameId, code: p.code, state: fold(start, r.events), envelope: env, status: "lobby", anchorWall: now });
     rt.head = 1;
-    rt.seedCommitment = commitment;
     rt.pushRing({ seq: 1, events: r.events });
-    rt.seatHashes.set(0, hashToken(seatToken));
-    rt.startNoHumansTimer();
+    rt.seatHashes.set(seat, hashToken(seatToken));
+    rt.seatPlayers.set(seat, playerId);
     rt.rearm();
     return { runtime: rt, seatToken };
   }
@@ -306,7 +332,8 @@ export class RoomRuntime {
     const L = { ...DEFAULT_LIMITS, ...deps.limits };
     const room = db.getRoom(gameId);
     if (!room) throw new Error(`no room ${gameId}`);
-    const config = JSON.parse(room.configJson) as ToyConfig;
+    if (room.engineVersion !== ENGINE_VERSION) throw new Error(`room ${gameId} was made by engine ${room.engineVersion}, this is ${ENGINE_VERSION}`);
+    const config = JSON.parse(room.configJson) as InitConfig;
 
     let state = initialState(config);
     let envelope: Envelope | null = null;
@@ -332,21 +359,21 @@ export class RoomRuntime {
       }
     }
 
-    const ring: RingEntry[] = [];
+    const rows: { seq: number; events: GameEvent[]; cmdId: string | null; actor: string }[] = [];
     const PAGE = 1000;
     for (;;) {
-      const rows = db.journalFrom(gameId, head + 1, PAGE);
-      for (const row of rows) {
+      const page = db.journalFrom(gameId, head + 1, PAGE);
+      for (const row of page) {
         if (row.seq !== head + 1) throw new Error(`journal gap in ${gameId}: expected ${head + 1}, got ${row.seq}`);
         const events = JSON.parse(row.eventsJson) as GameEvent[];
         state = fold(state, events);
         if (row.secretDeltaEnc) envelope = JSON.parse(secretBox.open(row.secretDeltaEnc, `${gameId}:${row.seq}`)) as Envelope;
         head = row.seq;
         lastActivity = Math.max(lastActivity, row.createdAt);
-        ring.push(row.cmdId ? { seq: row.seq, events, cause: { cmdId: row.cmdId, by: Number(row.actor) } } : { seq: row.seq, events });
-        if (ring.length > L.ringSize) ring.shift();
+        rows.push({ seq: row.seq, events, cmdId: row.cmdId, actor: row.actor });
+        if (rows.length > L.ringSize) rows.shift();
       }
-      if (rows.length < PAGE) break;
+      if (page.length < PAGE) break;
     }
     if (!envelope) throw new Error(`no secret envelope for ${gameId}`);
 
@@ -359,17 +386,25 @@ export class RoomRuntime {
       anchorWall: Math.max(Math.floor(deps.clock.wall()), lastActivity),
     });
     rt.head = head;
-    rt.ring = ring;
+    rt.ring = rows.map((r) => rt.entryOf(r.seq, r.events, r.cmdId, r.actor));
     rt.lastSnapshotSeq = snapSeq;
-    rt.seedCommitment = room.seedCommitment;
-    for (const s of db.seats(gameId)) rt.seatHashes.set(s.seat, Buffer.from(s.tokenHash));
-    for (const s of state.seats) if (s.connected) rt.startGrace(s.seat, L.restoreGraceMs);
+    for (const s of db.seats(gameId)) {
+      rt.seatHashes.set(s.seat, Buffer.from(s.tokenHash));
+      rt.seatPlayers.set(s.seat, s.playerId);
+    }
+    for (const p of state.players) if (p.conn.connected && rt.seatPlayers.get(p.seat) === p.id) rt.startGrace(p.seat, L.restoreGraceMs);
     // Downtime starts at the last durable write: a journal row, a snapshot or a heartbeat.
     rt.pendingRebase = rt.roomNow() - lastActivity + L.rebaseGraceMs;
     rt.enqueue(() => rt.applyRebase());
-    rt.startNoHumansTimer();
+    rt.syncSuspendTimer();
     log.info({ gameId, code: room.code, seq: rt.head, fromSnapshot: snapSeq }, "room restored");
     return rt;
+  }
+
+  /** A journal row as a ring entry. Cause.by is a seat: the journaled playerId is mapped through the state. */
+  private entryOf(seq: number, events: GameEvent[], cmdId: string | null, actor: string): RingEntry {
+    const p = cmdId ? boardSel.findPlayer(this.state, actor) : undefined;
+    return cmdId && p ? { seq, events, cause: { cmdId, by: p.seat } } : { seq, events };
   }
 
   // ---------- public API ----------
@@ -426,25 +461,27 @@ export class RoomRuntime {
       }
       const seatToken = newSeatToken();
       const tokenHash = hashToken(seatToken);
+      const playerId = randomUUID();
       let seat = -1;
-      const out = this.execute({ actor: "system", cmd: { type: "AddPlayer", name: nickname } }, null, (events, now): NewSeatRow => {
+      const out = this.execute({ actor: "system", cmd: { type: "AddPlayer", playerId, name: nickname } }, null, (events, now): NewSeatRow => {
         const joined = events.find((e) => e.e === "PlayerJoined");
-        if (!joined || joined.e !== "PlayerJoined") throw new Error("AddPlayer without PlayerJoined");
-        seat = joined.seat;
+        if (joined?.e !== "PlayerJoined") throw new Error("AddPlayer without PlayerJoined");
+        seat = joined.player.seat;
         return {
           gameId: this.gameId,
           seat,
-          playerId: randomUUID(),
-          displayName: nickname,
+          playerId,
+          displayName: joined.player.name,
           tokenHash,
           kind: "human",
           createdAt: now,
           ...(claimHash ? { claimHash } : {}),
         };
       });
-      if (out.kind === "rejected") throw new ClaimSeatError(out.error.code === "ILLEGAL_PHASE" ? "GAME_STARTED" : "ROOM_FULL");
+      if (out.kind === "rejected") throw new ClaimSeatError(claimErrorOf(out.error.code));
       if (out.kind !== "committed") throw new Error("seat claim was not committed");
       this.seatHashes.set(seat, tokenHash);
+      this.seatPlayers.set(seat, playerId);
       this.afterApply(out.entry);
       return { seat, seatToken };
     });
@@ -509,8 +546,7 @@ export class RoomRuntime {
     this.cancelRetry();
     for (const t of this.graceTimers.values()) this.deps.scheduler.cancel(t);
     this.graceTimers.clear();
-    if (this.noHumansTimer) this.deps.scheduler.cancel(this.noHumansTimer);
-    this.noHumansTimer = null;
+    this.cancelSuspendTimer();
     for (const info of this.conns.values()) this.clearConnTimers(info);
     this.conns.clear();
     this.writeSnapshot();
@@ -549,6 +585,10 @@ export class RoomRuntime {
   }
   viewerHash(viewer: Viewer): string {
     return stateHash(projectFor(this.state, viewer));
+  }
+  /** The playerId at a seat (from the seat rows), or null. */
+  playerIdAt(seat: number): PlayerId | null {
+    return this.seatPlayers.get(seat) ?? null;
   }
 
   // ---------- queue ----------
@@ -644,16 +684,16 @@ export class RoomRuntime {
     const g = this.graceTimers.get(seat);
     if (g) this.deps.scheduler.cancel(g);
     this.graceTimers.delete(seat);
-    if (this.noHumansTimer) this.deps.scheduler.cancel(this.noHumansTimer);
-    this.noHumansTimer = null;
-    this.suspendDue = false;
-    if (!this.state.seats[seat]?.connected) this.enqueue(() => this.runSystem({ type: "PlayerConnection", seat, connected: true }));
-    if (this.state.pause?.reason === "noHumans") this.enqueue(() => this.runSystem({ type: "Unsuspend" }));
+    const id = this.seatPlayers.get(seat);
+    if (id && !boardSel.findPlayer(this.state, id)?.conn.connected) this.enqueue(() => this.runSystem({ type: "PlayerConnection", player: id, connected: true }));
+    // Presence check: the PlayerConnection above already resumes a noHumans pause (engine finalize).
+    this.enqueue(() => {
+      if (this.state.pause?.reason === "noHumans" || this.roomStatus === "suspended") this.runSystem({ type: "ResumeFromSuspend" });
+    });
   }
 
   private seatNotLive(seat: number) {
     this.startGrace(seat, this.L.disconnectGraceMs);
-    if (this.liveSeats().length === 0) this.startNoHumansTimer();
   }
 
   private startGrace(seat: number, ms: number) {
@@ -664,33 +704,57 @@ export class RoomRuntime {
         if (this.graceTimers.get(seat) !== t) return;
         this.graceTimers.delete(seat);
         if (this.holders.get(seat)?.live) return;
-        this.runSystem({ type: "PlayerConnection", seat, connected: false });
+        const id = this.seatPlayers.get(seat);
+        if (id && boardSel.findPlayer(this.state, id)?.conn.connected) this.runSystem({ type: "PlayerConnection", player: id, connected: false });
       }),
     );
     this.graceTimers.set(seat, t);
   }
 
-  private startNoHumansTimer() {
-    if (this.noHumansTimer || this.liveSeats().length > 0) return;
-    const t = this.deps.scheduler.at(this.deps.clock.mono() + this.L.noHumansSuspendMs, () =>
+  private cancelSuspendTimer() {
+    if (this.suspendTimer) this.deps.scheduler.cancel(this.suspendTimer);
+    this.suspendTimer = null;
+  }
+
+  /**
+   * The engine pauses by itself (noHumans) when no active player is connected. After
+   * rules.afk.noHumansSuspendMs in that pause the room is marked suspended (stage2-design §10.2 item 13).
+   */
+  private syncSuspendTimer() {
+    const p = this.state.pause;
+    if (this.disposed || p?.reason !== "noHumans" || this.roomStatus !== "active") return this.cancelSuspendTimer();
+    if (this.suspendTimer) return;
+    const dueRoom = p.since + this.state.rules.afk.noHumansSuspendMs;
+    const t = this.deps.scheduler.at(this.deps.clock.mono() + Math.max(0, dueRoom - this.roomNow()), () =>
       this.enqueue(() => {
-        if (this.noHumansTimer !== t) return;
-        this.noHumansTimer = null;
-        if (this.liveSeats().length > 0) return;
+        if (this.suspendTimer !== t) return;
+        this.suspendTimer = null;
         this.suspendDue = true;
         this.suspend();
       }),
     );
-    this.noHumansTimer = t;
+    this.suspendTimer = t;
   }
 
-  private suspend(): Outcome {
-    const out = this.runSystem({ type: "Suspend" });
-    if (out.kind !== "failed") this.suspendDue = false;
-    if (out.kind === "committed") {
-      for (const info of this.conns.values()) if (info.bound?.kind === "spectator") info.conn.send(Msg.Notice, { kind: "suspended" });
+  /** Re-checks presence in the engine, then marks the room suspended. Returns false when a write failed. */
+  private suspend(): boolean {
+    if (this.runSystem({ type: "SuspendNoHumans" }).kind === "failed") return false;
+    if (this.state.pause?.reason !== "noHumans" || this.roomStatus !== "active") {
+      this.suspendDue = false;
+      return true;
     }
-    return out;
+    try {
+      this.deps.persistence.setStatus(this.gameId, "suspended", this.roomNow());
+    } catch (err) {
+      this.log.error({ err, gameId: this.gameId }, "marking the room suspended failed");
+      this.scheduleRetry();
+      return false;
+    }
+    this.suspendDue = false;
+    this.roomStatus = "suspended";
+    this.log.info({ gameId: this.gameId }, "room suspended (no humans)");
+    for (const info of this.conns.values()) if (info.bound?.kind === "spectator") info.conn.send(Msg.Notice, { kind: "suspended" });
+    return true;
   }
 
   // ---------- messages ----------
@@ -776,7 +840,12 @@ export class RoomRuntime {
       }
     }
     if (takeover) this.superseded.get(seat)?.delete(clientId);
-    info.bound = { kind: "player", seat, clientId };
+    const playerId = this.seatPlayers.get(seat);
+    if (!playerId) {
+      this.closeConn(info, Close.AuthFailed);
+      return false;
+    }
+    info.bound = { kind: "player", seat, playerId, clientId };
     this.holders.set(seat, { connId: info.conn.id, clientId, conn: info.conn, live: true });
     if (!wasLive) this.seatLive(seat);
     return true;
@@ -812,37 +881,44 @@ export class RoomRuntime {
     if (!b || b.kind !== "player") return this.closeConn(info, Close.PolicyViolation);
     const parsed = CmdMsg.safeParse(raw);
     if (!parsed.success) return this.ackError(info.conn, raw, "BAD_CMD", "bad command");
-    const { cmdId, cmd } = parsed.data;
-    const seat = b.seat;
-    if (!this.takeToken(seat, this.buckets, this.L.cmdRatePerSec, this.L.cmdBurst)) return this.ack(info.conn, { cmdId, ok: false, error: { code: "RATE_LIMITED", msg: "too many commands" } });
+    const { cmdId } = parsed.data;
+    const cmd = parsed.data.cmd as Command;
+    const actor = b.playerId;
+    if (!this.takeToken(actor, this.buckets, this.L.cmdRatePerSec, this.L.cmdBurst)) return this.ack(info.conn, { cmdId, ok: false, error: { code: "RATE_LIMITED", msg: "too many commands" } });
     if (this.draining) return this.ack(info.conn, { cmdId, ok: false, error: { code: "RETRY_LATER", msg: "server restarting" } });
 
-    // Dedupe: this seat's LRU, then the journal, then rejected_cmds.
-    const hit = this.dedupe.get(seat)?.get(cmdId);
-    if (hit) return this.ack(info.conn, hit.ok ? { cmdId, ok: true, seq: hit.seq } : { cmdId, ok: false, error: hit.error });
-    const actor = String(seat);
+    // Dedupe: this player's LRU, then the journal, then rejected_cmds. A retried
+    // HostReissueSeat cannot get its token again (it was only in the lost ack), so it is
+    // answered STALE and the host sends a fresh rotation (stage2-design §10.2 item 11).
+    const reissueAgain: AckMsg = { cmdId, ok: false, error: { code: "STALE", msg: "reissue again" } };
+    const hit = this.dedupe.get(actor)?.get(cmdId);
+    if (hit) {
+      if (hit.ok && cmd.type === "HostReissueSeat") return this.ack(info.conn, reissueAgain);
+      return this.ack(info.conn, hit.ok ? { cmdId, ok: true, seq: hit.seq } : { cmdId, ok: false, error: hit.error });
+    }
     const acc = this.deps.persistence.findAccepted(this.gameId, cmdId);
     if (acc) {
       if (acc.actor !== actor) return this.ack(info.conn, { cmdId, ok: false, error: { code: "BAD_CMD", msg: "cmdId already used" } });
-      this.remember(seat, cmdId, { ok: true, seq: acc.seq });
+      this.remember(actor, cmdId, { ok: true, seq: acc.seq });
+      if (cmd.type === "HostReissueSeat") return this.ack(info.conn, reissueAgain);
       return this.ack(info.conn, { cmdId, ok: true, seq: acc.seq });
     }
     const rej = this.deps.persistence.findRejected(this.gameId, cmdId);
     if (rej) {
       if (rej.actor !== actor) return this.ack(info.conn, { cmdId, ok: false, error: { code: "BAD_CMD", msg: "cmdId already used" } });
       const error = JSON.parse(rej.errorJson) as { code: ErrorCode; msg: string };
-      this.remember(seat, cmdId, { ok: false, error });
+      this.remember(actor, cmdId, { ok: false, error });
       return this.ack(info.conn, { cmdId, ok: false, error });
     }
 
-    const out = this.execute({ actor: seat, cmd: cmd as Command }, cmdId);
+    const out = this.execute({ actor, cmd }, cmdId, undefined, b.seat);
     switch (out.kind) {
       case "rejected": {
         const error = { code: out.error.code as ErrorCode, msg: out.error.msg.slice(0, 200) };
         if (!TRANSIENT_ERRORS.has(error.code)) {
           // Each stored rejection is an fsynced insert: a tighter bucket. Over it, nothing is
           // stored and the client re-sends the same cmdId later.
-          if (!this.takeToken(seat, this.rejectBuckets, this.L.rejectRatePerSec, this.L.rejectBurst)) {
+          if (!this.takeToken(actor, this.rejectBuckets, this.L.rejectRatePerSec, this.L.rejectBurst)) {
             return this.ack(info.conn, { cmdId, ok: false, error: { code: "RATE_LIMITED", msg: "too many rejected commands" } });
           }
           try {
@@ -854,35 +930,35 @@ export class RoomRuntime {
             this.log.error({ err, gameId: this.gameId, cmdId }, "storing a rejection failed");
             return this.ack(info.conn, { cmdId, ok: false, error: { code: "INTERNAL", msg: "try again" } });
           }
-          this.remember(seat, cmdId, { ok: false, error });
+          this.remember(actor, cmdId, { ok: false, error });
         }
         return this.ack(info.conn, { cmdId, ok: false, error });
       }
       case "committed":
-        this.remember(seat, cmdId, { ok: true, seq: out.entry.seq });
-        return this.afterApply(out.entry, { conn: info.conn, cmdId });
+        this.remember(actor, cmdId, { ok: true, seq: out.entry.seq });
+        return this.afterApply(out.entry, { conn: info.conn, cmdId, ...(out.seatToken ? { seatToken: out.seatToken } : {}) });
       default:
         return this.ack(info.conn, { cmdId, ok: false, error: { code: "INTERNAL", msg: "try again" } });
     }
   }
 
-  private takeToken(seat: number, buckets: Map<number, { tokens: number; at: number }>, ratePerSec: number, burst: number): boolean {
+  private takeToken(key: string, buckets: Map<string, { tokens: number; at: number }>, ratePerSec: number, burst: number): boolean {
     const t = this.deps.clock.mono();
-    const b = buckets.get(seat) ?? { tokens: burst, at: t };
+    const b = buckets.get(key) ?? { tokens: burst, at: t };
     b.tokens = Math.min(burst, b.tokens + ((t - b.at) / 1000) * ratePerSec);
     b.at = t;
-    buckets.set(seat, b);
+    buckets.set(key, b);
     if (b.tokens < 1) return false;
     b.tokens -= 1;
     return true;
   }
 
-  private remember(seat: number, cmdId: string, hit: DedupeHit) {
-    const m = this.dedupe.get(seat) ?? new Map<string, DedupeHit>();
+  private remember(actor: string, cmdId: string, hit: DedupeHit) {
+    const m = this.dedupe.get(actor) ?? new Map<string, DedupeHit>();
     m.delete(cmdId);
     m.set(cmdId, hit);
     while (m.size > this.L.dedupeLru) m.delete(m.keys().next().value!);
-    this.dedupe.set(seat, m);
+    this.dedupe.set(actor, m);
   }
 
   private ack(conn: Conn, msg: AckMsg) {
@@ -897,13 +973,14 @@ export class RoomRuntime {
   // ---------- pipeline ----------
 
   /** decide, commit, apply. Nothing is sent and memory is unchanged until the commit returned. */
-  private execute(input: DecideInput, cmdId: string | null, makeSeat?: (events: GameEvent[], now: number) => NewSeatRow): Outcome {
+  private execute(input: DecideInput, cmdId: string | null, makeSeat?: (events: GameEvent[], now: number) => NewSeatRow, seat?: number): Outcome {
     const env = this.envelope;
     const now = this.roomNow();
     const rng = this.deps.rngFactory(env.rng.seed, env.rng.counter);
     let r;
     try {
-      r = decide(this.state, env.engine, input, { now, rng });
+      const budget = this.L.animBudgetMs;
+      r = decide(this.state, env.engine, input, { now, rng, content: this.content, ...(budget === null ? {} : { animBudgetMs: () => budget }) });
     } catch (err) {
       this.log.error({ err, gameId: this.gameId, cmd: input.cmd }, "decide threw");
       return { kind: "failed" };
@@ -913,44 +990,98 @@ export class RoomRuntime {
 
     const seq = this.head + 1;
     const changed = r.secret !== env.engine || rng.counter !== env.rng.counter;
-    const next: Envelope = changed ? { v: 1, rng: { seed: env.rng.seed, counter: rng.counter }, engine: r.secret } : env;
+    const next: Envelope = changed ? { v: 2, rng: { seed: env.rng.seed, counter: rng.counter }, engine: r.secret } : env;
     const row: NewJournalRow = {
       gameId: this.gameId,
       seq,
       cmdId,
-      actor: input.actor === "system" ? "system" : String(input.actor),
+      actor: input.actor,
       cmdJson: JSON.stringify(input.cmd),
       eventsJson: JSON.stringify(r.events),
       secretDeltaEnc: changed ? this.deps.secretBox.seal(JSON.stringify(next), `${this.gameId}:${seq}`) : null,
       createdAt: now,
     };
+    const extra: CommitExtra = {};
     const status = this.statusAfter(r.events);
+    if (status) extra.status = status;
+    let rotated: { seat: number; token: string; hash: Buffer } | null = null;
+    const leftSeats: number[] = [];
     try {
-      const seat = makeSeat?.(r.events, now);
-      this.deps.persistence.commit(row, { ...(seat ? { seat } : {}), ...(status ? { status } : {}) });
+      const seatRow = makeSeat?.(r.events, now);
+      if (seatRow) extra.seat = seatRow;
+      for (const ev of r.events) {
+        if (ev.e === "PlayerLeftLobby") {
+          // The seat frees up: delete its row with this journal row.
+          const s = boardSel.findPlayer(this.state, ev.player)?.seat;
+          if (s !== undefined && this.seatPlayers.get(s) === ev.player) leftSeats.push(s);
+        } else if (ev.e === "SeatTokenRotated" && this.seatPlayers.has(ev.seat)) {
+          const token = newSeatToken();
+          rotated = { seat: ev.seat, token, hash: hashToken(token) };
+        } else if (ev.e === "GameEnded") {
+          extra.seedReveal = ev.seedReveal;
+          const started = this.state.startedAt ?? now;
+          extra.result = {
+            gameId: this.gameId,
+            finishedAt: now,
+            winnersJson: JSON.stringify(ev.winners),
+            reason: ev.reason,
+            netWorthsJson: JSON.stringify(ev.netWorths),
+            rounds: this.state.turn.round,
+            durationS: Math.max(0, Math.round((now - started) / 1000)),
+          };
+        }
+      }
+      if (leftSeats.length > 1) throw new Error("more than one lobby seat freed in one command");
+      if (leftSeats.length === 1) extra.deleteSeat = leftSeats[0]!;
+      if (rotated) extra.rotateSeat = { seat: rotated.seat, tokenHash: rotated.hash };
+      this.deps.persistence.commit(row, extra);
     } catch (err) {
       this.log.error({ err, gameId: this.gameId, seq }, "journal commit failed");
       return { kind: "failed" };
     }
     this.deps.hooks?.afterCommit?.(seq);
 
+    // Cause for the broadcast: the sender's seat (before the fold; a kicked seat is gone after).
+    const bySeat = seat ?? (input.actor !== "system" ? boardSel.findPlayer(this.state, input.actor)?.seat : undefined);
     this.state = fold(this.state, r.events);
     this.head = seq;
     this.envelope = next;
     if (status) this.roomStatus = status;
-    const entry: RingEntry = cmdId && input.actor !== "system" ? { seq, events: r.events, cause: { cmdId, by: input.actor } } : { seq, events: r.events };
+    for (const s of leftSeats) this.freeSeat(s);
+    if (rotated) this.seatHashes.set(rotated.seat, rotated.hash);
+    const entry: RingEntry = cmdId && bySeat !== undefined ? { seq, events: r.events, cause: { cmdId, by: bySeat } } : { seq, events: r.events };
     this.pushRing(entry);
-    return { kind: "committed", entry };
+    return rotated ? { kind: "committed", entry, seatToken: rotated.token, rotatedSeat: rotated.seat } : { kind: "committed", entry };
   }
 
   private statusAfter(events: GameEvent[]): RoomStatus | undefined {
     let s = this.roomStatus;
     for (const e of events) {
       if (e.e === "GameStarted") s = "active";
-      else if (e.e === "GamePaused" && e.reason === "noHumans") s = "suspended";
-      else if (e.e === "GameResumed" && this.roomStatus === "suspended") s = "active";
+      else if (e.e === "GameResumed" && s === "suspended") s = "active";
+      else if (e.e === "GameEnded") s = "finished";
     }
     return s !== this.roomStatus ? s : undefined;
+  }
+
+  /** A lobby kick: the seat row is gone, the token dies, the socket is told and closed (4102). */
+  private freeSeat(seat: number) {
+    this.seatHashes.delete(seat);
+    this.seatPlayers.delete(seat);
+    this.superseded.delete(seat);
+    const g = this.graceTimers.get(seat);
+    if (g) this.deps.scheduler.cancel(g);
+    this.graceTimers.delete(seat);
+    const h = this.holders.get(seat);
+    this.holders.delete(seat);
+    const info = h ? this.conns.get(h.connId) : undefined;
+    if (info) {
+      info.bound = null;
+      info.conn.send(Msg.Notice, { kind: "kicked" });
+      this.closeConn(info, Close.Kicked);
+    } else if (h?.conn) {
+      h.conn.close(Close.Kicked);
+    }
   }
 
   private runSystem(cmd: SystemCommand): Outcome {
@@ -959,11 +1090,13 @@ export class RoomRuntime {
     if (out.kind === "committed") {
       this.retryDelayMs = this.L.retryMinMs;
       this.afterApply(out.entry);
-    } else if (out.kind === "failed") {
-      // Not re-armed from the state: the timer is already due and would fire again at once.
+    } else if (out.kind === "failed" || out.kind === "rejected") {
+      // A Timeout or PlayerConnection never rejects (the engine throws instead): either way
+      // this is a bug or a failed write. Not re-armed from the state, since that timer is
+      // already due and would fire again at once: back off and alert.
+      if (out.kind === "rejected") this.log.error({ gameId: this.gameId, cmd, error: out.error }, "system command rejected");
       this.scheduleRetry();
     } else {
-      if (out.kind === "rejected") this.log.warn({ gameId: this.gameId, cmd, error: out.error }, "system command rejected");
       this.rearm(); // noop: a stale or early Timeout re-arms from the state
     }
     return out;
@@ -1002,48 +1135,70 @@ export class RoomRuntime {
 
   /**
    * Re-derives every system duty from the state and the live presence and writes what is
-   * missing: the restore rebase, seat presence, Unsuspend, Suspend, then the engine timer.
-   * Stops at the first failure (which schedules the next retry).
+   * missing: the restore rebase, player presence, the presence pause checks, the suspend
+   * mark, then the engine timer. Stops at the first failure (which schedules the next retry).
    */
   private reconcile() {
     if (this.draining || this.disposed) return;
     if (this.applyRebase()?.kind === "failed") return;
-    for (const s of this.state.seats) {
-      if (this.graceTimers.has(s.seat)) continue; // decided when its grace ends
-      const live = this.holders.get(s.seat)?.live === true;
-      if (s.connected !== live && this.runSystem({ type: "PlayerConnection", seat: s.seat, connected: live }).kind === "failed") return;
+    for (const p of this.state.players) {
+      if (this.seatPlayers.get(p.seat) !== p.id) continue;
+      if (this.graceTimers.has(p.seat)) continue; // decided when its grace ends
+      const live = this.holders.get(p.seat)?.live === true;
+      if (p.conn.connected !== live && this.runSystem({ type: "PlayerConnection", player: p.id, connected: live }).kind === "failed") return;
     }
-    const anyLive = this.liveSeats().length > 0;
-    if (this.state.pause?.reason === "noHumans" && anyLive && this.runSystem({ type: "Unsuspend" }).kind === "failed") return;
-    if (this.suspendDue) {
-      if (anyLive) this.suspendDue = false;
-      else if (this.suspend().kind === "failed") return;
+    if (boardSel.inGame(this.state)) {
+      const anyone = boardSel.activeConnected(this.state).length > 0;
+      const paused = this.state.pause?.reason === "noHumans";
+      if (paused === anyone && this.runSystem({ type: anyone ? "ResumeFromSuspend" : "SuspendNoHumans" }).kind === "failed") return;
     }
+    if (this.suspendDue && !this.suspend()) return;
     this.rearm();
   }
 
-  /** Broadcast, ack the sender, re-arm, snapshot. */
-  private afterApply(entry: RingEntry, sender?: { conn: Conn; cmdId: string }) {
+  /** Broadcast, ack the sender, seat side effects, re-arm, snapshot. */
+  private afterApply(entry: RingEntry, sender?: { conn: Conn; cmdId: string; seatToken?: string }) {
     this.broadcast(entry);
-    if (sender) this.ack(sender.conn, { cmdId: sender.cmdId, ok: true, seq: entry.seq });
+    if (sender) this.ack(sender.conn, { cmdId: sender.cmdId, ok: true, seq: entry.seq, ...(sender.seatToken ? { seatToken: sender.seatToken } : {}) });
+    for (const ev of entry.events) {
+      if (ev.e === "SeatTokenRotated") this.closeSeatSockets(ev.seat, Close.AuthFailed, sender?.conn);
+      else if (ev.e === "PlayerRemoved" && ev.reason === "kicked") {
+        // In game a kicked player stays and watches as themselves.
+        const p = boardSel.findPlayer(this.state, ev.player);
+        const h = p ? this.holders.get(p.seat) : undefined;
+        if (h?.live && h.conn) h.conn.send(Msg.Notice, { kind: "kicked" });
+      }
+    }
     this.rearm();
-    if (entry.seq % this.L.snapshotEvery === 0 || entry.events.some((e) => e.e === "TurnEnded")) this.writeSnapshot();
+    this.syncSuspendTimer();
+    if (entry.seq % this.L.snapshotEvery === 0 || entry.events.some((e) => e.e === "TurnStarted")) this.writeSnapshot();
+  }
+
+  /** A reissued seat: its old token is dead, so its socket goes (4105). The sender keeps theirs. */
+  private closeSeatSockets(seat: number, code: number, except?: Conn) {
+    const h = this.holders.get(seat);
+    if (!h) return;
+    const info = this.conns.get(h.connId);
+    if (info && info.conn !== except) this.closeConn(info, code);
+    else if (!info && h.conn && h.conn !== except) h.conn.close(code);
+    if (h.conn !== except) this.holders.delete(seat);
   }
 
   private broadcast(entry: RingEntry) {
     const checkpoint = isHashCheckpoint(entry.seq, entry.events);
-    const perViewer = new Map<string, { events: GameEvent[]; hash?: string }>();
+    const perViewer = new Map<string, { events: GameEvent[]; hidden: boolean; hash?: string }>();
     for (const info of this.conns.values()) {
       if (!info.bound) continue;
       const v = viewerOf(info.bound);
       let c = perViewer.get(String(v));
       if (!c) {
-        c = { events: redactFor(entry.events, v) };
+        const events = redactFor(this.state, entry.events, v);
+        c = { events, hidden: redacted(entry.events, events) };
         if (checkpoint) c.hash = stateHash(projectFor(this.state, v));
         perViewer.set(String(v), c);
       }
       const msg: EvMsg = { seq: entry.seq, events: c.events };
-      if (entry.cause) msg.cause = entry.cause;
+      if (entry.cause && !c.hidden) msg.cause = entry.cause;
       if (c.hash !== undefined) msg.hash = c.hash;
       info.conn.send(Msg.Ev, msg);
     }
@@ -1060,7 +1215,8 @@ export class RoomRuntime {
   private sendWelcome(info: ConnInfo, lastSeq: number, forceSnapshot: boolean) {
     const b = info.bound!;
     const v = viewerOf(b);
-    const you: You = b.kind === "player" ? { kind: "player", seat: b.seat, isHost: b.seat === this.state.hostSeat } : { kind: "spectator" };
+    const you: You =
+      b.kind === "player" ? { kind: "player", seat: b.seat, playerId: b.playerId, isHost: b.seat === this.state.hostSeat } : { kind: "spectator" };
     const base = {
       you,
       gameId: this.gameId,
@@ -1068,12 +1224,12 @@ export class RoomRuntime {
       serverNow: this.roomNow(),
       seq: this.head,
       hash: stateHash(projectFor(this.state, v)),
-      ...(this.seedCommitment ? { seedCommitment: this.seedCommitment } : {}),
+      seedCommitment: this.state.seedCommitment,
     };
     const snapshot = forceSnapshot || lastSeq <= 0 || lastSeq > this.head || this.head - lastSeq > this.L.snapshotThreshold;
     const msg: Welcome = snapshot
       ? { ...base, snapshot: projectFor(this.state, v) }
-      : { ...base, events: this.entriesFrom(lastSeq + 1).map((e) => toBatch(e, v)) };
+      : { ...base, events: this.entriesFrom(lastSeq + 1).map((e) => toBatch(this.state, e, v)) };
     info.conn.send(Msg.Welcome, msg);
   }
 
@@ -1081,10 +1237,9 @@ export class RoomRuntime {
     if (from > this.head) return [];
     const first = this.ring[0]?.seq;
     if (first !== undefined && first <= from) return this.ring.slice(from - first);
-    return this.deps.persistence.journalFrom(this.gameId, from, this.head - from + 1).map((row) => {
-      const events = JSON.parse(row.eventsJson) as GameEvent[];
-      return row.cmdId ? { seq: row.seq, events, cause: { cmdId: row.cmdId, by: Number(row.actor) } } : { seq: row.seq, events };
-    });
+    return this.deps.persistence
+      .journalFrom(this.gameId, from, this.head - from + 1)
+      .map((row) => this.entryOf(row.seq, JSON.parse(row.eventsJson) as GameEvent[], row.cmdId, row.actor));
   }
 
   // ---------- timers and snapshots ----------
@@ -1159,10 +1314,14 @@ export class RoomRuntime {
   }
 }
 
-const viewerOf = (b: Binding): Viewer => (b.kind === "player" ? b.seat : "spectator");
+const viewerOf = (b: Binding): Viewer => (b.kind === "player" ? b.playerId : "spectator");
 
-function toBatch(e: RingEntry, v: Viewer): EvBatch {
-  const b: EvBatch = { seq: e.seq, events: redactFor(e.events, v) };
-  if (e.cause) b.cause = e.cause;
+/** Did redaction hide anything? Then the cause (who sent it) is hidden too. */
+const redacted = (full: readonly GameEvent[], sent: readonly GameEvent[]): boolean => sent.some((ev, i) => ev !== full[i]);
+
+function toBatch(state: GameState, e: RingEntry, v: Viewer): EvBatch {
+  const events = redactFor(state, e.events, v);
+  const b: EvBatch = { seq: e.seq, events };
+  if (e.cause && !redacted(e.events, events)) b.cause = e.cause;
   return b;
 }

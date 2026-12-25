@@ -6,6 +6,7 @@ import * as schema from "./schema";
 export { schema };
 export { ROOM_STATUSES } from "./schema";
 export type {
+  GameResultRow,
   JournalRow,
   NewJournalRow,
   NewRoomRow,

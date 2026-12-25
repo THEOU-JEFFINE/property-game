@@ -1,8 +1,8 @@
-import { ENGINE_VERSION, projectFor, type GameState } from "@game/engine";
+import { ENGINE_VERSION, projectFor, type GameEvent, type GameState } from "@game/engine";
 import { Close, Limits, PROTOCOL_VERSION } from "@game/protocol";
 import { describe, expect, it } from "vitest";
 import { RecordingConn } from "../../src/runtime/fakes";
-import { ackFor, cmd, evNames, makeWorld, newGame, player, spectator, startGame } from "./world";
+import { ackFor, cmd, evNames, makeWorld, newGame, pidAt, player, spectator, startGame } from "./world";
 
 describe("RoomRuntime sessions", () => {
   it("supersede rules: new clientId wins, superseded clientId refused, takeover allowed", async () => {
@@ -16,7 +16,7 @@ describe("RoomRuntime sessions", () => {
     const b = player(rt, tokens[0]!, { clientId: "tab-b-xxxx" });
     expect(a.of("notice")).toEqual([{ kind: "superseded" }]);
     expect(a.closedWith).toBe(Close.Superseded);
-    expect(b.last("welcome")?.you).toEqual({ kind: "player", seat: 0, isHost: true });
+    expect(b.last("welcome")?.you).toEqual({ kind: "player", seat: 0, playerId: pidAt(rt, 0), isHost: true });
     expect(presence()).toBe(p0); // the binding moved without a presence change
 
     // The old tab auto-rejoins: refused.
@@ -37,7 +37,7 @@ describe("RoomRuntime sessions", () => {
     expect(a3.closedWith).toBe(Close.Replaced);
     expect(a3.of("notice")).toEqual([]);
     expect(a4.of("welcome")).toHaveLength(1);
-    const id = cmd(rt, a4, { type: "Draw" });
+    const id = cmd(rt, a4, { type: "VoteEndGame", yes: true });
     expect(ackFor(a4, id)).toMatchObject({ ok: true });
     expect(presence()).toBe(p0);
   });
@@ -92,7 +92,7 @@ describe("RoomRuntime sessions", () => {
     const s3 = spectator(rt);
     expect(s3.closedWith).toBe(Close.RoomFull);
     const seq = rt.seq;
-    rt.message(s1, "cmd", { cmdId: "spectator-cmd-1", cmd: { type: "Draw" } });
+    rt.message(s1, "cmd", { cmdId: "spectator-cmd-1", cmd: { type: "SetReady", ready: true } });
     expect(s1.closedWith).toBe(Close.PolicyViolation);
     expect(s1.of("ack")).toEqual([]);
     expect(rt.seq).toBe(seq);
@@ -102,12 +102,12 @@ describe("RoomRuntime sessions", () => {
 
   it("catch-up: ring, journal, and snapshot over 500", async () => {
     const w = makeWorld({ cmdBurst: 1e9, ringSize: 100 });
-    const { rt, tokens } = await newGame(w, 2, { turnMs: 600_000 });
+    const { rt, tokens } = await newGame(w, 2);
     const [p0] = startGame(rt, tokens);
     const states = new Map<number, GameState>();
     for (let i = 0; i < 320; i++) {
-      cmd(rt, p0!, { type: i % 2 === 0 ? "Pause" : "Resume" });
-      states.set(rt.seq, projectFor(rt.debugState().state, 1));
+      cmd(rt, p0!, { type: i % 2 === 0 ? "HostPause" : "HostResume" });
+      states.set(rt.seq, projectFor(rt.debugState().state, pidAt(rt, 1)));
     }
     const head = rt.seq;
     expect(head).toBeGreaterThan(320);
@@ -116,26 +116,26 @@ describe("RoomRuntime sessions", () => {
     // Inside the ring.
     const ring = welcomeFor(head - 50);
     expect(ring.events!.map((b) => b.seq)).toEqual(Array.from({ length: 50 }, (_, i) => head - 49 + i));
-    expect(ring.hash).toBe(rt.viewerHash(1));
+    expect(ring.hash).toBe(rt.viewerHash(pidAt(rt, 1)));
     // Older than the ring: from the journal, same shape (cause kept).
     const old = welcomeFor(head - 300);
     expect(old.events!.map((b) => b.seq)).toEqual(Array.from({ length: 300 }, (_, i) => head - 299 + i));
     expect(old.events![0]!.cause).toMatchObject({ by: 0 });
     // Folding the batches onto the old state reaches the head hash.
     const { fold, stateHash } = await import("@game/engine");
-    const rebuilt = old.events!.reduce((s, b) => fold(s, b.events), states.get(head - 300)!);
-    expect(stateHash(projectFor(rebuilt, 1))).toBe(old.hash);
+    const rebuilt = old.events!.reduce((s, b) => fold(s, b.events as GameEvent[]), states.get(head - 300)!);
+    expect(stateHash(projectFor(rebuilt, pidAt(rt, 1)))).toBe(old.hash);
     // Up to date: empty batch list.
     expect(welcomeFor(head).events).toEqual([]);
     // Snapshots: no lastSeq, a future lastSeq, and lastSeq 0.
     for (const ls of [undefined, 0, head + 5]) {
       const wv = welcomeFor(ls);
-      expect(wv.snapshot).toEqual(projectFor(rt.debugState().state, 1));
+      expect(wv.snapshot).toEqual(projectFor(rt.debugState().state, pidAt(rt, 1)));
       expect(wv.events).toBeUndefined();
     }
 
     // More than 500 behind: snapshot.
-    for (let i = 0; i < 300; i++) cmd(rt, p0!, { type: i % 2 === 0 ? "Pause" : "Resume" });
+    for (let i = 0; i < 300; i++) cmd(rt, p0!, { type: i % 2 === 0 ? "HostPause" : "HostResume" });
     expect(welcomeFor(rt.seq - Limits.SNAPSHOT_THRESHOLD - 1).snapshot).toBeDefined();
     expect(welcomeFor(rt.seq - Limits.SNAPSHOT_THRESHOLD).events).toHaveLength(Limits.SNAPSHOT_THRESHOLD);
 

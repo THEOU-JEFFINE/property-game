@@ -15,7 +15,7 @@ import {
   stripRecoveryToken,
   StorageKeys,
 } from "../src";
-import { CODE, FakeBackend, GAME_ID, History, TOKEN, channelHub, connected, flush } from "./fakes";
+import { CODE, FakeBackend, GAME_ID, History, TOKEN, channelHub, connected, flush, CMD } from "./fakes";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -32,12 +32,12 @@ describe("sync-client", () => {
     const h = new History();
     const { t, link, backend } = await connected(h);
     const hello = link.of("hello")[0] as Hello;
-    expect(hello).toMatchObject({ protocolVersion: 2, engineVersion: 1, seatToken: TOKEN, clientId: t.clientId });
+    expect(hello).toMatchObject({ protocolVersion: 3, engineVersion: 2, seatToken: TOKEN, clientId: t.clientId });
     expect(hello.lastSeq).toBeUndefined();
     expect(backend.rejoins[0]).toEqual({ seatToken: TOKEN });
     expect(t.status).toBe("live");
     expect(t.seq).toBe(h.seq);
-    expect(t.you).toEqual({ kind: "player", seat: 0, isHost: true });
+    expect(t.you).toEqual({ kind: "player", seat: 0, playerId: "p0", isHost: true });
     expect(t.localHash()).toBe(h.hash(h.seq, 0));
     await t.close();
   });
@@ -86,7 +86,7 @@ describe("sync-client", () => {
     const { t, link } = await connected(h);
     link.drop();
     expect(t.status).toBe("reconnecting");
-    const ids = Array.from({ length: 25 }, () => t.send({ type: "Draw" }).cmdId);
+    const ids = Array.from({ length: 25 }, () => t.send(CMD).cmdId);
     expect(link.of("cmd")).toHaveLength(0); // nothing sent while down
 
     link.reconnect();
@@ -115,11 +115,11 @@ describe("sync-client", () => {
   it("acks: ok and rule errors remove, duplicates are ignored, transient errors retry", async () => {
     const h = new History();
     const { t, link } = await connected(h);
-    const ok = t.send({ type: "Draw" });
+    const ok = t.send(CMD);
     const stale = t.send({ type: "Roll", stepId: 0 });
-    const limited = t.send({ type: "Draw" });
-    const internal = t.send({ type: "Draw" });
-    const paused = t.send({ type: "Draw" });
+    const limited = t.send(CMD);
+    const internal = t.send(CMD);
+    const paused = t.send(CMD);
     link.clear();
 
     link.deliver("ack", { cmdId: ok.cmdId, ok: true, seq: 5 });
@@ -158,8 +158,8 @@ describe("sync-client", () => {
     const h = new History();
     const { t, link } = await connected(h);
     link.drop();
-    for (let i = 0; i < Limits.OUTBOX_CAP; i++) t.send({ type: "Draw" });
-    expect(() => t.send({ type: "Draw" })).toThrow(OutboxFullError);
+    for (let i = 0; i < Limits.OUTBOX_CAP; i++) t.send(CMD);
+    expect(() => t.send(CMD)).toThrow(OutboxFullError);
     await t.close();
   });
 
@@ -167,7 +167,7 @@ describe("sync-client", () => {
     const h = new History();
     // notice{superseded} then 4100: status superseded, never rejoins.
     const a = await connected(h);
-    const pending = a.t.send({ type: "Draw" });
+    const pending = a.t.send(CMD);
     const notices: string[] = [];
     a.t.onNotice((n) => notices.push(n.kind));
     a.link.deliver("notice", { kind: "superseded" });
@@ -180,7 +180,7 @@ describe("sync-client", () => {
     expect(notices).toEqual(["superseded"]);
     a.t.wake(); // a superseded tab ignores visibility and online events
     expect(a.backend.joinCalls).toBe(1);
-    expect(() => a.t.send({ type: "Draw" })).toThrow(TransportClosedError);
+    expect(() => a.t.send(CMD)).toThrow(TransportClosedError);
     // Unacked commands fail at once: a later "Play here" must not replay stale moves.
     await expect(pending.ack).rejects.toMatchObject({ name: "TransportClosedError", reason: "superseded" });
     expect(a.t.unacked).toEqual([]);
@@ -218,7 +218,7 @@ describe("sync-client", () => {
     const h = new History();
     const giveUp = vi.fn();
     const { t, link, backend } = await connected(h, { onGiveUp: giveUp });
-    const cmd = t.send({ type: "Draw" });
+    const cmd = t.send(CMD);
     link.close(4001);
     expect(t.status).toBe("reconnecting");
     await vi.advanceTimersByTimeAsync(250);
@@ -244,7 +244,7 @@ describe("sync-client", () => {
     expect(backend.spectates).toBe(1);
     expect((link.of("hello")[0] as Hello).spectatorTicket).toMatch(/^ticket-1/);
     expect(t.you).toEqual({ kind: "spectator" });
-    expect(() => t.send({ type: "Draw" })).toThrow();
+    expect(() => t.send(CMD)).toThrow();
     link.close(4105);
     await vi.advanceTimersByTimeAsync(250);
     expect(backend.spectates).toBe(2);
@@ -263,7 +263,7 @@ describe("sync-client", () => {
     const bc = channelHub();
     const old = await connected(h, { bc, clientId: "tab-old-1234" });
     old.link.drop(); // offline, so the commands stay unacked
-    const c1 = old.t.send({ type: "Draw" });
+    const c1 = old.t.send(CMD);
     const c2 = old.t.send({ type: "EndTurn", stepId: 0 });
 
     const backend2 = new FakeBackend();
@@ -402,6 +402,28 @@ describe("sync-client", () => {
     const b = await connected(h, { storage, seatToken: undefined as unknown as string });
     expect((b.link.of("hello")[0] as Hello).seatToken).toBe(TOKEN);
     expect(b.backend.rejoins[0]).toEqual({ seatToken: TOKEN, gameId: GAME_ID });
+    await b.t.close();
+  });
+
+  it("a host who reissues their own seat keeps the new token for rejoin and reload", async () => {
+    const h = new History();
+    const local = memoryKv();
+    const storage = kvStorage(local, memoryKv());
+    const { t, link } = await connected(h, { storage });
+    const NEW = "BBBBBBBBBBBBBBBBBBBBBB";
+    const other = t.send({ type: "HostReissueSeat", seat: 1 });
+    link.deliver("ack", { cmdId: other.cmdId, ok: true, seq: 5, seatToken: "CCCCCCCCCCCCCCCCCCCCCC" });
+    await other.ack;
+    // Another seat's token is only shown, never adopted.
+    expect(local.map.get(StorageKeys.seat(GAME_ID))).toBe(TOKEN);
+    const own = t.send({ type: "HostReissueSeat", seat: 0 });
+    link.deliver("ack", { cmdId: own.cmdId, ok: true, seq: 6, seatToken: NEW });
+    await own.ack;
+    expect(local.map.get(StorageKeys.seat(GAME_ID))).toBe(NEW);
+    await t.close();
+    const b = await connected(h, { storage, seatToken: undefined as unknown as string });
+    expect((b.link.of("hello")[0] as Hello).seatToken).toBe(NEW);
+    expect(b.backend.rejoins[0]).toMatchObject({ seatToken: NEW });
     await b.t.close();
   });
 

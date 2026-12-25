@@ -50,6 +50,32 @@ export const RejoinRes = z.object({
 });
 export type RejoinRes = z.infer<typeof RejoinRes>;
 
+/**
+ * GET /rooms/:code/result -> 200 for a finished game (404 NO_ROOM otherwise). Public, like
+ * spectating: names, net worths and the seed reveal (check it with the commitment).
+ * POST /rooms/:code/rejoin on a finished game answers 410 GAME_ENDED.
+ */
+export const GameResultRes = z.object({
+  code: RoomCode,
+  gameId: z.string(),
+  finishedAt: z.number().int(),
+  reason: z.string(),
+  rounds: z.number().int().min(0),
+  durationS: z.number().int().min(0),
+  seedCommitment: z.string().nullable(),
+  seedReveal: z.string().nullable(),
+  players: z.array(
+    z.object({
+      seat: z.number().int().min(0).max(11),
+      playerId: z.string(),
+      name: z.string(),
+      netWorth: z.number().int(),
+      winner: z.boolean(),
+    }),
+  ),
+});
+export type GameResultRes = z.infer<typeof GameResultRes>;
+
 /** POST /rooms/:code/spectate -> 200 */
 export const SpectateReq = z.object({}).optional();
 export const SpectateRes = z.object({ gameId: z.string(), ticket: z.string() });
@@ -60,8 +86,10 @@ export const RestErrorCode = z.enum([
   "BAD_TOKEN", // 401
   "ORIGIN", // 403
   "NO_ROOM", // 404
+  "GAME_ENDED", // 410: the game is over; GET /rooms/:code/result has the outcome
   "ROOM_FULL", // 409: 12 seats taken
   "GAME_STARTED", // 409: seats close at start
+  "ROOM_LOCKED", // 409: the host locked the lobby
   "SPECTATORS_FULL", // 409
   "RATE_LIMITED", // 429
   "INTERNAL", // 500

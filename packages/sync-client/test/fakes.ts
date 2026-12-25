@@ -1,4 +1,4 @@
-import { fold, initialState, projectFor, stateHash, type GameEvent, type GameState, type Viewer } from "@game/engine";
+import { DEFAULT_COLORS, DEFAULT_TOKENS, fold, initialState, projectFor, stateHash, type GameEvent, type GameState, type HouseRules, type Viewer } from "@game/engine";
 import { Limits, type EvBatch, type RejoinReq, type RejoinRes, type SpectateRes, type Welcome } from "@game/protocol";
 import { vi } from "vitest";
 import { ColyseusTransport, memoryStorage, type Backend, type ChannelFactory, type ChannelLike, type ConnectOptions, type RoomLink } from "../src";
@@ -94,13 +94,50 @@ export class FakeBackend implements Backend {
   }
 }
 
+/** Plain rules for fixtures (sync-client may not import @game/content). */
+export const TEST_RULES: HouseRules = {
+  board: "test",
+  startingCash: 1500,
+  salary: 200,
+  stock: { small: 32, large: 12 },
+  doubleSalaryOnExactLanding: false,
+  auctionOnDecline: true,
+  auctionMinIncrement: 10,
+  evenBuilding: true,
+  unimprovedSetMultiplier: 2,
+  mortgageInterestPct: 10,
+  rentWhileDetained: true,
+  cellFine: 50,
+  maxCellTurns: 3,
+  jackpot: "off",
+  boostDie: false,
+  tripleDoublesToCell: true,
+  multiCreditorSplit: "seatOrder",
+  bankBankruptcy: "auctionAll",
+  privateTrades: false,
+  end: { mode: "lastStanding" },
+  endVote: { threshold: "majorityConnectedHumans" },
+  timers: { rollMs: 30_000, decideMs: 30_000, auctionMs: 15_000, auctionExtendMs: 3_000, auctionMaxMs: 45_000, raiseFundsMs: 120_000, tradeTtlMs: 180_000, turnBudgetMs: 90_000 },
+  afk: { maxStrikes: 3, reconnectMs: 180_000, noHumansSuspendMs: 600_000 },
+};
+
+/** Player ids in fixtures are "p<seat>". */
+export const pid = (seat: number) => `p${seat}`;
+/** Tests name viewers by seat; the wire uses playerIds. */
+const asViewer = (v: Viewer | number): Viewer => (typeof v === "number" ? pid(v) : v);
+/** A lobby command that is valid as a payload (the fake server never runs it). */
+export const CMD = { type: "SetReady", ready: true } as const;
+
 /** A tiny authoritative history to build welcomes and evs with real hashes. */
 export class History {
   states: GameState[] = [];
   batches: GameEvent[][] = [];
   constructor(players = 2) {
-    this.states.push(initialState({ gameId: GAME_ID, turnMs: 30_000, maxSeats: 12, minPlayers: 1 }));
-    for (let i = 0; i < players; i++) this.push([{ e: "PlayerJoined", seat: i, name: `p${i}` }]);
+    this.states.push(initialState({ gameId: GAME_ID, seedCommitment: "c0ffee", rulesChoice: { preset: "auto" }, rules: TEST_RULES }));
+    for (let i = 0; i < players; i++)
+      this.push([
+        { e: "PlayerJoined", player: { id: pid(i), seat: i, name: `p${i}`, color: DEFAULT_COLORS[i]!, tokenStyle: DEFAULT_TOKENS[i]!, initials: `P${i}` }, at: 0 },
+      ]);
   }
   get head(): GameState {
     return this.states.at(-1)!;
@@ -115,26 +152,28 @@ export class History {
   }
   /** A filler batch (ConnectionChanged toggles). */
   next(): EvBatch {
-    return this.push([{ e: "ConnectionChanged", seat: 0, connected: this.seq % 2 === 0 }]);
+    return this.push([{ e: "ConnectionChanged", player: pid(0), connected: this.seq % 2 === 0, at: this.seq, removeAt: null }]);
   }
-  hash(seq: number, viewer: Viewer): string {
-    return stateHash(projectFor(this.states[seq]!, viewer));
+  hash(seq: number, viewer: Viewer | number): string {
+    return stateHash(projectFor(this.states[seq]!, asViewer(viewer)));
   }
   batch(seq: number): EvBatch {
     return { seq, events: this.batches[seq - 1]! };
   }
-  snapshotWelcome(viewer: Viewer, seq = this.seq): Welcome {
+  snapshotWelcome(viewer: Viewer | number, seq = this.seq): Welcome {
+    const v = asViewer(viewer);
+    const seat = typeof viewer === "number" ? viewer : Number(String(viewer).slice(1));
     return {
-      you: viewer === "spectator" ? { kind: "spectator" } : { kind: "player", seat: viewer, isHost: viewer === 0 },
+      you: v === "spectator" ? { kind: "spectator" } : { kind: "player", seat, playerId: v, isHost: seat === 0 },
       gameId: GAME_ID,
       code: CODE,
       serverNow: Date.now(),
       seq,
-      hash: this.hash(seq, viewer),
-      snapshot: projectFor(this.states[seq]!, viewer),
+      hash: this.hash(seq, v),
+      snapshot: projectFor(this.states[seq]!, v),
     };
   }
-  eventsWelcome(viewer: Viewer, fromSeq: number, toSeq = this.seq): Welcome {
+  eventsWelcome(viewer: Viewer | number, fromSeq: number, toSeq = this.seq): Welcome {
     const events: EvBatch[] = [];
     for (let s = fromSeq; s <= toSeq; s++) events.push(this.batch(s));
     return { ...this.snapshotWelcome(viewer, toSeq), snapshot: undefined, events } as unknown as Welcome;
@@ -148,7 +187,7 @@ export async function connected(h: History, extra: Partial<ConnectOptions> = {},
   const opts: ConnectOptions = { api: "http://x", rt: "ws://x", code: CODE, seatToken: TOKEN, storage: memoryStorage(), bc: null, visibility: false, backend, ...extra };
   const p = ColyseusTransport.connect(opts);
   await vi.advanceTimersByTimeAsync(opts.bc ? Limits.HANDOVER_WAIT_MS : 0);
-  const viewer: Viewer = backend.rejoins.at(-1)?.seatToken ? (backend.seat ?? 0) : "spectator";
+  const viewer: Viewer | number = backend.rejoins.at(-1)?.seatToken ? (backend.seat ?? 0) : "spectator";
   backend.last.deliver("welcome", h.snapshotWelcome(viewer));
   const t = await p;
   return { t, backend, link: backend.last };

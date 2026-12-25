@@ -34,11 +34,10 @@ describe("config", () => {
     expect(fs.statSync(path.join(dataDir, "secret.key")).mode & 0o777).toBe(0o600);
   });
 
-  it("reads REST_LIMIT_SCALE and TURN_MS, and rejects bad values", () => {
-    expect(loadConfig({}, {})).toMatchObject({ restLimitScale: 1, turnMs: 30_000 });
-    expect(loadConfig({}, { REST_LIMIT_SCALE: "10", TURN_MS: "2000" })).toMatchObject({ restLimitScale: 10, turnMs: 2000 });
+  it("reads REST_LIMIT_SCALE and rejects bad values", () => {
+    expect(loadConfig({}, {})).toMatchObject({ restLimitScale: 1 });
+    expect(loadConfig({}, { REST_LIMIT_SCALE: "10" })).toMatchObject({ restLimitScale: 10 });
     expect(() => loadConfig({}, { REST_LIMIT_SCALE: "0.5" })).toThrow(/REST_LIMIT_SCALE/);
-    expect(() => loadConfig({}, { TURN_MS: "abc" })).toThrow(/TURN_MS/);
   });
 
   it("checks exact origins", () => {

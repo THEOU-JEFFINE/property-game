@@ -1,5 +1,5 @@
 // Shared setup for RoomRuntime unit tests: fake clock, fake scheduler, memory persistence.
-import { ENGINE_VERSION, type Command, type ToyConfig } from "@game/engine";
+import { ENGINE_VERSION, boardSel, legalActions, nextTimer, type Command, type GameState, type PlayerId, type RulesOverrides } from "@game/engine";
 import { PROTOCOL_VERSION, type ServerPayloads } from "@game/protocol";
 import { randomUUID } from "node:crypto";
 import { createHmacRng } from "../../src/crypto/hmacRng";
@@ -37,13 +37,16 @@ export function restartWorld(w: World, limits: Partial<RuntimeLimits> = {}): Wor
   return makeWorld({ ...w.deps.limits, ...limits }, w.db, w.clock);
 }
 
-export async function newGame(w: World, players = 2, config: Partial<Omit<ToyConfig, "gameId">> = {}) {
+export async function newGame(w: World, players = 2) {
   const gameId = randomUUID();
-  const { runtime: rt, seatToken } = RoomRuntime.create(w.deps, { gameId, code: "ABCDEF", hostName: "host", config });
+  const { runtime: rt, seatToken } = RoomRuntime.create(w.deps, { gameId, code: "ABCDEF", hostName: "host" });
   const tokens = [seatToken];
   for (let i = 1; i < players; i++) tokens.push((await rt.claimSeat(`p${i}`)).seatToken);
   return { rt, tokens, gameId };
 }
+
+export const stateOf = (rt: RoomRuntime): GameState => rt.debugState().state;
+export const pidAt = (rt: RoomRuntime, seat: number): PlayerId => rt.playerIdAt(seat)!;
 
 let n = 0;
 export interface HelloOpts {
@@ -83,10 +86,74 @@ export function ackFor(conn: RecordingConn, cmdId: string): ServerPayloads["ack"
 export const eventsOf = (conn: RecordingConn) => conn.of("ev").flatMap((e) => e.events);
 export const evNames = (conn: RecordingConn) => eventsOf(conn).map((e) => e.e);
 
-/** Starts the game with every seat connected. Returns the player conns. */
-export function startGame(rt: RoomRuntime, tokens: string[]) {
+/** Sends and throws unless accepted. */
+export function ok(rt: RoomRuntime, conn: RecordingConn, command: Command): number {
+  const id = cmd(rt, conn, command);
+  const a = ackFor(conn, id);
+  if (!a?.ok) throw new Error(`${command.type} failed: ${JSON.stringify(a)}`);
+  return a.seq;
+}
+
+/**
+ * Connects every seat, applies rule overrides, readies everyone and starts. Returns the
+ * player conns (index = seat).
+ */
+export function startGame(rt: RoomRuntime, tokens: string[], overrides?: RulesOverrides) {
   const conns = tokens.map((t) => player(rt, t));
-  const a = cmd(rt, conns[0]!, { type: "Start" });
-  if (!ackFor(conns[0]!, a)?.ok) throw new Error("start failed");
+  if (overrides) ok(rt, conns[0]!, { type: "HostSetRules", preset: "auto", overrides });
+  for (let i = 1; i < conns.length; i++) ok(rt, conns[i]!, { type: "SetReady", ready: true });
+  ok(rt, conns[0]!, { type: "HostStart" });
   return conns;
+}
+
+/** The conn of the player whose turn it is. */
+export function turnConn(rt: RoomRuntime, conns: RecordingConn[]): RecordingConn {
+  const s = stateOf(rt);
+  const p = boardSel.findPlayer(s, s.turn.player!)!;
+  return conns[p.seat]!;
+}
+
+/** Moves the fake clock past the pacing floor and rolls for the turn player. */
+export function rollNow(w: World, rt: RoomRuntime, conns: RecordingConn[]): string {
+  const s = stateOf(rt);
+  if (s.phase.t === "awaitRoll" || s.phase.t === "cellDecision") {
+    const wait = s.phase.opensAt - rt.roomNow();
+    if (wait > 0) w.sched.advance(wait);
+  }
+  return cmd(rt, turnConn(rt, conns), { type: "Roll", stepId: stateOf(rt).stepId });
+}
+
+/** The legal commands of the player at a seat, at room time. */
+export const legalAt = (rt: RoomRuntime, seat: number): Command[] => legalActions(stateOf(rt), pidAt(rt, seat), rt.roomNow());
+
+/** Turn commands a scripted player prefers, best first. */
+const PREFER = ["Buy", "ChooseShuttle", "PayCellFine", "Roll", "EndTurn"] as const;
+
+/**
+ * Plays the turn player only (buy whenever possible), advancing the fake clock to the next
+ * deadline when they have nothing to do (auctions, debts), until pred holds.
+ */
+export function playUntil(w: World, rt: RoomRuntime, conns: RecordingConn[], pred: (s: GameState) => boolean, maxSteps = 400): GameState {
+  for (let i = 0; i < maxSteps; i++) {
+    const s = stateOf(rt);
+    if (pred(s)) return s;
+    if (s.phase.t === "gameOver") throw new Error("game over before the condition held");
+    const p = s.turn.player ? boardSel.findPlayer(s, s.turn.player) : undefined;
+    const legal = p ? legalAt(rt, p.seat) : [];
+    const pick = PREFER.map((t) => legal.find((c) => c.type === t)).find((c) => c !== undefined);
+    if (pick) {
+      const id = cmd(rt, conns[p!.seat]!, pick);
+      if (!ackFor(conns[p!.seat]!, id)?.ok) throw new Error(`${pick.type} refused: ${JSON.stringify(ackFor(conns[p!.seat]!, id))}`);
+      continue;
+    }
+    // Pacing floor, an auction or a debt: let time pass to the next deadline.
+    const opens = s.phase.t === "awaitRoll" || s.phase.t === "cellDecision" ? s.phase.opensAt : Infinity;
+    const due = Math.min(opens, rt.debugState().state.turn.deadlineAt ?? Infinity, nextDue(rt));
+    w.sched.advance(Math.max(1, due === Infinity ? 1000 : due - rt.roomNow()));
+  }
+  throw new Error("condition not reached");
+}
+
+function nextDue(rt: RoomRuntime): number {
+  return nextTimer(stateOf(rt))?.dueAt ?? Infinity;
 }

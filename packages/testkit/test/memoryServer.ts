@@ -5,9 +5,11 @@ import {
   initialSecret,
   initialState,
   isHashCheckpoint,
+  nextTimer,
   projectFor,
   redactFor,
   stateHash,
+  type ContentPort,
   type DecideInput,
   type GameEvent,
   type GameState,
@@ -18,12 +20,15 @@ import {
 import { CmdMsg, Hello, type AckMsg, type EvBatch, type Welcome } from "@game/protocol";
 import type { Backend, RoomLink } from "@game/sync-client";
 import type { TableRest } from "../src";
+// The engine's own test board and rules (testkit may not import @game/content).
+import { testContent, testRules } from "../../engine/test/fixtures/rules";
 
 const CODE = "MEMRMS";
 const GAME = "mem-game";
 
 interface Conn {
   viewer: Viewer | null;
+  seat: number | null;
   deliver(type: string, payload: unknown): void;
 }
 
@@ -33,9 +38,12 @@ interface Conn {
  * own tests only; the real rules live in apps/server.
  */
 export class MemoryServer {
-  state: GameState = initialState({ gameId: GAME, turnMs: 60_000, maxSeats: 12, minPlayers: 1 });
-  secret: ServerSecret = initialSecret();
+  content: ContentPort = testContent();
+  state: GameState = initialState({ gameId: GAME, seedCommitment: "memory", rulesChoice: { preset: "test" }, rules: testRules() });
+  secret: ServerSecret = initialSecret({ seedHex: "00", saltHex: "00" });
   rng = createTestRng(7);
+  /** Fixed clock moved by the tests; bots read it through serverNow. */
+  now = 1_800_000_000_000;
   log: GameEvent[][] = [];
   tokens: string[] = [];
   acks = new Map<string, AckMsg>();
@@ -53,20 +61,20 @@ export class MemoryServer {
   }
 
   private run(input: DecideInput, cmdId?: string): AckMsg | null {
-    const r = decide(this.state, this.secret, input, { now: Date.now(), rng: this.rng });
+    const r = decide(this.state, this.secret, input, { now: this.now, rng: this.rng, content: this.content });
     if (!r.ok) return cmdId ? { cmdId, ok: false, error: r.error } : null;
     if (r.events.length === 0) return null;
     this.state = fold(this.state, r.events);
     this.secret = r.secret;
     this.log.push(r.events);
     const seq = this.seq;
-    const by = typeof input.actor === "number" ? input.actor : null;
+    const by = input.actor === "system" ? null : (this.state.players.find((p) => p.id === input.actor)?.seat ?? null);
     for (const c of this.conns) {
       if (c.viewer === null || this.dropEv?.(seq, c.viewer)) continue;
       const hash = isHashCheckpoint(seq, r.events) ? this.viewerHash(c.viewer) : undefined;
       c.deliver("ev", {
         seq,
-        events: redactFor(r.events, c.viewer),
+        events: redactFor(this.state, r.events, c.viewer),
         ...(cmdId && by !== null ? { cause: { cmdId, by } } : {}),
         ...(hash ? { hash } : {}),
       });
@@ -78,19 +86,33 @@ export class MemoryServer {
     this.run({ actor: "system", cmd });
   }
 
+  /** Moves the clock to the next deadline (or 1 s) and fires due timers. */
+  tick() {
+    const next = nextTimer(this.state);
+    this.now = Math.max(this.now + 1000, next?.dueAt ?? 0);
+    for (let i = 0; i < 20; i++) {
+      const due = nextTimer(this.state);
+      if (!due || due.dueAt > this.now) break;
+      const before = this.seq;
+      this.system({ type: "Timeout", timerToken: due.timerToken });
+      if (this.seq === before) break;
+    }
+  }
+
   private welcome(c: Conn, lastSeq: number | undefined): Welcome {
     const v = c.viewer!;
     const base = {
-      you: v === "spectator" ? ({ kind: "spectator" } as const) : ({ kind: "player", seat: v, isHost: v === 0 } as const),
+      you: v === "spectator" ? ({ kind: "spectator" } as const) : ({ kind: "player", seat: c.seat!, playerId: v, isHost: this.state.hostSeat === c.seat } as const),
       gameId: GAME,
       code: CODE,
-      serverNow: Date.now(),
+      serverNow: this.now,
       seq: this.seq,
       hash: this.viewerHash(v),
     };
     if (!lastSeq || lastSeq > this.seq) return { ...base, snapshot: projectFor(this.state, v) };
     const events: EvBatch[] = [];
-    for (let s = lastSeq + 1; s <= this.seq; s++) events.push({ seq: s, events: redactFor(this.log[s - 1]!, v) });
+    // Redaction needs the state only for private trades, which these tests leave off.
+    for (let s = lastSeq + 1; s <= this.seq; s++) events.push({ seq: s, events: redactFor(this.state, this.log[s - 1]!, v) });
     return { ...base, events };
   }
 
@@ -100,8 +122,10 @@ export class MemoryServer {
       if (h.seatToken) {
         const seat = this.tokens.indexOf(h.seatToken);
         if (seat < 0) throw new Error("bad token");
-        c.viewer = seat;
-        if (!this.state.seats[seat]?.connected) this.system({ type: "PlayerConnection", seat, connected: true });
+        const p = this.state.players.find((x) => x.seat === seat)!;
+        c.viewer = p.id;
+        c.seat = seat;
+        if (!p.conn.connected) this.system({ type: "PlayerConnection", player: p.id, connected: true });
       } else c.viewer = "spectator";
       c.deliver("welcome", this.welcome(c, h.lastSeq));
     } else if (type === "sync") {
@@ -109,10 +133,10 @@ export class MemoryServer {
       const from = (raw as { fromSeq: number }).fromSeq;
       c.deliver("welcome", this.welcome(c, from === 0 ? undefined : from - 1));
     } else if (type === "ping") {
-      c.deliver("pong", { t0: (raw as { t0: number }).t0, serverNow: Date.now() });
+      c.deliver("pong", { t0: (raw as { t0: number }).t0, serverNow: this.now });
     } else if (type === "cmd") {
       const m = CmdMsg.parse(raw);
-      if (typeof c.viewer !== "number") throw new Error("not a player");
+      if (c.viewer === null || c.viewer === "spectator") throw new Error("not a player");
       const ack = this.acks.get(m.cmdId) ?? this.run({ actor: c.viewer, cmd: m.cmd }, m.cmdId)!;
       this.acks.set(m.cmdId, ack);
       c.deliver("ack", ack);
@@ -120,8 +144,8 @@ export class MemoryServer {
   }
 
   private addSeat(name: string) {
-    const seat = this.state.seats.length;
-    this.system({ type: "AddPlayer", name });
+    const seat = this.state.players.length;
+    this.system({ type: "AddPlayer", playerId: `p${seat}`, name });
     const token = `tok${String(seat).padStart(2, "0")}`.padEnd(22, "x");
     this.tokens.push(token);
     return { seat, token };
@@ -156,6 +180,7 @@ export class MemoryServer {
     const leaves: ((c: number) => void)[] = [];
     const conn: Conn = {
       viewer: null,
+      seat: null,
       deliver: (type, payload) => {
         const copy = structuredClone(payload);
         queueMicrotask(() => this.conns.has(conn) && handlers.get(type)?.(copy));

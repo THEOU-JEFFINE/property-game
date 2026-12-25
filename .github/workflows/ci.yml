@@ -5,7 +5,8 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "17 3 * * *" # nightly: the 10k-game sim joins this from Stage 3
+    - cron: "17 3 * * *" # nightly re-run of the checks; the 10k-game invariant run is in nightly.yml
+  workflow_dispatch:
 
 concurrency:
   # Only PR runs cancel each other; pushes to main and nightly runs never cancel a deploy.
@@ -29,6 +30,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:denylist
       - run: pnpm lint
+      - run: pnpm check:boundaries
+      - run: pnpm check:phases
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build

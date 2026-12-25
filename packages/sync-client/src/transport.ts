@@ -123,7 +123,7 @@ const isOurCode = (code: number) => code >= 4100 && code <= 4199;
 /** Errors after which retrying cannot help: the room is gone, or the request is refused. */
 const isFinal = (err: unknown) =>
   err instanceof NoRoomError || (err instanceof RestError && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429);
-const sameYou = (a: You, b: You) => a.kind === b.kind && (a.kind === "spectator" || (b.kind === "player" && a.seat === b.seat));
+const sameYou = (a: You, b: You) => a.kind === b.kind && (a.kind === "spectator" || (b.kind === "player" && a.seat === b.seat && a.playerId === b.playerId));
 
 function deferred<T>() {
   let resolve!: (v: T) => void;
@@ -290,7 +290,7 @@ export class ColyseusTransport implements GameTransport {
 
   get viewer(): Viewer | null {
     if (!this.you) return null;
-    return this.you.kind === "player" ? this.you.seat : "spectator";
+    return this.you.kind === "player" ? this.you.playerId : "spectator";
   }
 
   /** stateHash(projectFor(local, viewer)), or null before the first welcome. */
@@ -692,6 +692,7 @@ export class ColyseusTransport implements GameTransport {
     const a = p.data;
     const e = this.outbox.get(a.cmdId);
     if (!e) return; // a duplicate ack, or a command handed to another tab
+    if (a.ok && a.seatToken) this.adoptReissuedToken(e.msg, a.seatToken);
     if (a.ok || !RETRYABLE_ERRORS.has(a.error.code)) return this.finish(e, a);
     switch (a.error.code) {
       case "PAUSED":
@@ -706,6 +707,13 @@ export class ColyseusTransport implements GameTransport {
         if (e.internalTries > INTERNAL_MAX_RETRIES) return this.finish(e, a);
         return this.retryLater(e, INTERNAL_RETRY_MS);
     }
+  }
+
+  /** The host reissued their own seat: the old token is dead, so keep the new one for rejoin and reload. */
+  private adoptReissuedToken(msg: CmdMsg, token: string) {
+    if (msg.cmd.type !== "HostReissueSeat" || msg.cmd.seat !== this.seat || this.role.kind !== "player") return;
+    this.role.seatToken = token;
+    if (this.gameId) this.storage.setSeatToken(this.gameId, token);
   }
 
   private onPong(raw: unknown) {
@@ -726,10 +734,12 @@ export class ColyseusTransport implements GameTransport {
 
   private applyBatch(b: EvBatch) {
     if (!this.state) return;
-    this.state = fold(this.state, b.events);
+    // The wire schema is a little wider than GameEvent (AutoAction.action is any name); evolve ignores what it does not know.
+    const events = b.events as GameEvent[];
+    this.state = fold(this.state, events);
     this.seq = b.seq;
     this.buffer.delete(b.seq);
-    this.emitState(b.events, false);
+    this.emitState(events, false);
     if (b.events.some((e) => e.e === "GameResumed")) this.resendPaused();
   }
 

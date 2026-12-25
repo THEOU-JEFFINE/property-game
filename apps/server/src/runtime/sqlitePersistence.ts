@@ -5,7 +5,7 @@ import type { RoomStatus } from "@game/protocol";
 import { and, asc, desc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
 import { CodeTakenError, type Persistence } from "./ports";
 
-const { rooms, seats, journal, rejectedCmds, snapshots } = schema;
+const { rooms, seats, journal, rejectedCmds, snapshots, gameResults } = schema;
 const LIVE: RoomStatus[] = ["lobby", "active", "suspended"];
 
 function isCodeClash(err: unknown): boolean {
@@ -38,6 +38,18 @@ export function createSqlitePersistence(db: Db): Persistence {
           .get() ?? null
       );
     },
+    getFinishedRoomByCode(code) {
+      return (
+        db
+          .select()
+          .from(rooms)
+          .where(and(eq(rooms.code, code), eq(rooms.status, "finished")))
+          .get() ?? null
+      );
+    },
+    gameResult(gameId) {
+      return db.select().from(gameResults).where(eq(gameResults.gameId, gameId)).get() ?? null;
+    },
     createRoom(room: NewRoomRow, seat: NewSeatRow, first: NewJournalRow) {
       try {
         db.transaction((tx) => {
@@ -56,8 +68,20 @@ export function createSqlitePersistence(db: Db): Persistence {
     commit(row, extra) {
       db.transaction((tx) => {
         tx.insert(journal).values(row).run();
+        if (extra?.deleteSeat !== undefined)
+          tx.delete(seats)
+            .where(and(eq(seats.gameId, row.gameId), eq(seats.seat, extra.deleteSeat)))
+            .run();
         if (extra?.seat) tx.insert(seats).values(extra.seat).run();
+        if (extra?.rotateSeat)
+          tx.update(seats)
+            .set({ tokenHash: extra.rotateSeat.tokenHash, rotatedAt: row.createdAt })
+            .where(and(eq(seats.gameId, row.gameId), eq(seats.seat, extra.rotateSeat.seat)))
+            .run();
         if (extra?.status) updateStatus(tx, row.gameId, extra.status, row.createdAt);
+        if (extra?.seedReveal !== undefined)
+          tx.update(rooms).set({ seedReveal: extra.seedReveal, endedAt: row.createdAt }).where(eq(rooms.gameId, row.gameId)).run();
+        if (extra?.result) tx.insert(gameResults).values(extra.result).run();
       });
     },
     reject(row, keepPerActor) {

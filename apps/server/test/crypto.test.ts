@@ -1,6 +1,6 @@
 import { createHash, createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { createHmacRng, newSeed, seedCommitment } from "../src/crypto/hmacRng";
+import { createHmacRng, newSalt, newSeed, seedCommitment, verifySeedReveal } from "../src/crypto/hmacRng";
 import { createSecretBox } from "../src/crypto/secretBox";
 import { createTicketSigner, hashToken, matchTokenHash, newSeatToken } from "../src/crypto/tokens";
 
@@ -17,8 +17,21 @@ describe("crypto", () => {
     expect(Array.from({ length: 50 }, () => again.int(6))).toEqual(a);
     expect(a.every((x) => x >= 0 && x < 6)).toBe(true);
     expect(() => rng.int(0)).toThrow();
-    const s = newSeed();
-    expect(seedCommitment(s)).toBe(createHash("sha256").update(Buffer.from(s, "hex")).digest("hex"));
+  });
+
+  it("seed commitment is sha256(seed || salt) and the reveal verifies", () => {
+    const seed = newSeed();
+    const salt = newSalt();
+    expect(salt).toMatch(/^[0-9a-f]{32}$/);
+    const c = seedCommitment(seed, salt);
+    expect(c).toBe(createHash("sha256").update(Buffer.from(seed + salt, "hex")).digest("hex"));
+    // Unsalted (the Stage 1 bug) differs.
+    expect(c).not.toBe(createHash("sha256").update(Buffer.from(seed, "hex")).digest("hex"));
+    expect(verifySeedReveal(c, `${seed}.${salt}`)).toBe(true);
+    expect(verifySeedReveal(c, `${seed}.${newSalt()}`)).toBe(false);
+    expect(verifySeedReveal(c, `${newSeed()}.${salt}`)).toBe(false);
+    for (const bad of ["", seed, `${seed}.`, `${seed}.${salt}.x`, `${seed}.zz`]) expect(verifySeedReveal(c, bad)).toBe(false);
+    expect(verifySeedReveal("nothex", `${seed}.${salt}`)).toBe(false);
   });
 
   it("secret box: round trip, AAD bound, tamper detected", () => {

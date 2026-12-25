@@ -1,7 +1,7 @@
 // Test doubles for RoomRuntime unit tests (fake clock, scheduler, persistence, conn).
-import type { JournalRow, NewJournalRow, NewRoomRow, NewSeatRow, RoomRow, SeatRow, SnapshotRow } from "@game/db";
+import type { GameResultRow, JournalRow, NewJournalRow, NewRoomRow, NewSeatRow, RoomRow, SeatRow, SnapshotRow } from "@game/db";
 import type { RoomStatus, ServerPayloads } from "@game/protocol";
-import { CodeTakenError, type Conn, type Log, type MonotonicClock, type Persistence, type Scheduler, type TimerHandle } from "./ports";
+import { CodeTakenError, type CommitExtra, type Conn, type Log, type MonotonicClock, type Persistence, type Scheduler, type TimerHandle } from "./ports";
 
 export class FakeClock implements MonotonicClock {
   constructor(
@@ -70,6 +70,7 @@ export class MemoryPersistence implements Persistence {
   journal = new Map<string, JournalRow[]>();
   rejected = new Map<string, Map<string, { actor: string; errorJson: string; createdAt: number }>>();
   snapshots = new Map<string, SnapshotRow[]>();
+  results = new Map<string, GameResultRow>();
   /** Makes the next commit throw (before writing anything). */
   failNextCommit = false;
   /** Makes every commit throw while set (disk full, lock held). */
@@ -85,6 +86,14 @@ export class MemoryPersistence implements Persistence {
   getLiveRoomByCode(code: string) {
     for (const r of this.rooms.values()) if (r.code === code && ["lobby", "active", "suspended"].includes(r.status)) return { ...r };
     return null;
+  }
+  getFinishedRoomByCode(code: string) {
+    for (const r of this.rooms.values()) if (r.code === code && r.status === "finished") return { ...r };
+    return null;
+  }
+  gameResult(gameId: string) {
+    const r = this.results.get(gameId);
+    return r ? { ...r } : null;
   }
   createRoom(room: NewRoomRow, seat: NewSeatRow, first: NewJournalRow) {
     for (const r of this.rooms.values()) if (r.code === room.code && r.status !== "archived") throw new CodeTakenError(room.code);
@@ -105,17 +114,33 @@ export class MemoryPersistence implements Persistence {
   seats(gameId: string) {
     return (this.seatRows.get(gameId) ?? []).map((s) => ({ ...s, tokenHash: Buffer.from(s.tokenHash) }));
   }
-  commit(row: NewJournalRow, extra?: { seat?: NewSeatRow; status?: RoomStatus }) {
+  commit(row: NewJournalRow, extra?: CommitExtra) {
     if (this.failNextCommit || this.failCommits) {
       this.failNextCommit = false;
       this.failedCommits++;
       throw new Error("injected commit failure");
     }
     this.checkJournal(row);
-    if (extra?.seat) this.checkSeat(extra.seat);
+    const list = this.seatRows.get(row.gameId) ?? [];
+    const afterDelete = extra?.deleteSeat !== undefined ? list.filter((s) => s.seat !== extra.deleteSeat) : list;
+    if (extra?.seat && afterDelete.some((s) => s.seat === extra.seat!.seat)) throw new Error("UNIQUE constraint failed: seats");
+    if (extra?.seat?.claimHash && this.seatByClaim(extra.seat.claimHash)) throw new Error("UNIQUE constraint failed: seats.claim_hash");
     this.insertJournal(row);
+    if (extra?.deleteSeat !== undefined) this.seatRows.set(row.gameId, afterDelete);
     if (extra?.seat) this.insertSeat(extra.seat);
+    if (extra?.rotateSeat) this.rotateSeatToken(row.gameId, extra.rotateSeat.seat, extra.rotateSeat.tokenHash, row.createdAt);
     if (extra?.status) this.setStatus(row.gameId, extra.status, row.createdAt);
+    if (extra?.seedReveal !== undefined) {
+      const r = this.rooms.get(row.gameId);
+      if (r) {
+        r.seedReveal = extra.seedReveal;
+        r.endedAt = row.createdAt;
+      }
+    }
+    if (extra?.result) {
+      if (this.results.has(extra.result.gameId)) throw new Error("UNIQUE constraint failed: game_results");
+      this.results.set(extra.result.gameId, { ...extra.result });
+    }
     this.commits++;
   }
   reject(row: { gameId: string; cmdId: string; actor: string; errorJson: string; createdAt: number }, keepPerActor: number) {
