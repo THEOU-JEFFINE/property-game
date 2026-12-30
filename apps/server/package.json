@@ -11,7 +11,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@colyseus/core": "0.18.30",
+    "@colyseus/core": "0.18.31",
     "@colyseus/ws-transport": "0.18.5",
     "@game/content": "workspace:*",
     "@game/db": "workspace:*",
@@ -24,7 +24,7 @@
     "pino": "10.4.0"
   },
   "devDependencies": {
-    "@colyseus/sdk": "0.18.10",
+    "@colyseus/sdk": "0.18.11",
     "@game/config": "workspace:*",
     "@game/testkit": "workspace:*",
     "@types/better-sqlite3": "9.6.0",

@@ -15,7 +15,7 @@
     "@game/protocol": "workspace:*",
     "@game/engine": "workspace:*",
     "@game/sync-client": "workspace:*",
-    "@colyseus/sdk": "0.18.10"
+    "@colyseus/sdk": "0.18.11"
   },
   "devDependencies": {
     "@game/config": "workspace:*"
