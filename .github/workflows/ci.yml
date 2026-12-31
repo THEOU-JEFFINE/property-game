@@ -34,6 +34,8 @@ jobs:
       - run: pnpm check:phases
       - run: pnpm typecheck
       - run: pnpm test
+      # Balance drift (docs/stage3-design.md §9.4): 1,000 bot games against tools/sim/baseline/ci.json.
+      - run: pnpm --filter @game/sim drift
       - run: pnpm build
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm e2e

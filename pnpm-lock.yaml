@@ -191,6 +191,9 @@ importers:
       '@game/config':
         specifier: workspace:*
         version: link:../config
+      '@game/content':
+        specifier: workspace:*
+        version: link:../content
 
   packages/config: {}
 
@@ -335,6 +338,9 @@ importers:
       '@game/engine':
         specifier: workspace:*
         version: link:../../packages/engine
+      '@game/presentation':
+        specifier: workspace:*
+        version: link:../../packages/presentation
     devDependencies:
       '@game/config':
         specifier: workspace:*

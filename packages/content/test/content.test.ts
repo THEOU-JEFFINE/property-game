@@ -122,7 +122,7 @@ describe("rules presets", () => {
   it("a board override takes that board's economics", () => {
     const r = contentPort.resolveRules({ preset: "classic", overrides: { board: "party60" } }, 4);
     if (!r.ok) throw new Error(r.msg);
-    expect(r.rules).toMatchObject({ board: "party60", startingCash: 2100, salary: 300, stock: { small: 48, large: 18 }, boostDie: false });
+    expect(r.rules).toMatchObject({ board: "party60", startingCash: 1900, salary: 300, stock: { small: 48, large: 18 }, boostDie: false });
     expect(contentPort.resolveRules({ preset: "classic", overrides: { board: "nowhere" } }, 4).ok).toBe(false);
   });
 

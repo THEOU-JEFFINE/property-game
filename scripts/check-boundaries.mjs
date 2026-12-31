@@ -42,6 +42,37 @@ const cases = [
   { file: "apps/web/app/probe.tsx", code: "export const x = () => import(`@game/engine`);", fail: true },
   { file: "apps/web/app/probe.js", code: banned[0], fail: true },
   { file: "apps/web/app/probe.jsx", code: banned[0] + " export const Y = () => <div />;", fail: true },
+  // Product decision D2: bots never play a seat. Only tools/sim and the bots' own tests use them.
+  ...["apps/server/src/probe.ts", "apps/server/test/probe.ts", "apps/web/app/probe.tsx", "packages/sync-client/src/probe.ts", "packages/testkit/src/probe.ts", "packages/content/src/probe.ts"].map((file) => ({
+    file,
+    code: 'import { createBot } from "@game/bots"; export const x = createBot;',
+    fail: true,
+  })),
+  { file: "tools/sim/src/probe.ts", code: 'import { createBot } from "@game/bots"; export const x = createBot;', fail: false },
+  // The same rule for test folders, the web debug board, and dynamic routes around it.
+  ...["apps/web/app/debug/probe.tsx", "packages/sync-client/test/probe.ts", "packages/testkit/test/probe.ts", "packages/protocol/src/probe.ts"].map((file) => ({
+    file,
+    code: 'import { createBot } from "@game/bots"; export const x = createBot;',
+    fail: true,
+  })),
+  ...["apps/server/src/probe.ts", "apps/server/test/probe.ts", "apps/web/app/probe.tsx", "packages/sync-client/src/probe.ts", "packages/sync-client/test/probe.ts", "packages/testkit/test/probe.ts"].flatMap((file) => [
+    { file, code: 'export const x = () => import("@game/bots");', fail: true },
+    { file, code: 'export const x = require("@game/bots");', fail: true },
+  ]),
+  { file: "tools/sim/src/probe.ts", code: 'export const x = () => import("@game/bots");', fail: false },
+  // @game/sim runs the bots (runGame), so it is banned wherever the bots are: static, dynamic, require.
+  ...["apps/server/src/probe.ts", "apps/server/test/probe.ts", "apps/web/app/probe.tsx", "apps/web/app/debug/probe.tsx", "packages/sync-client/src/probe.ts", "packages/content/src/probe.ts", "packages/bots/src/probe.ts"].flatMap((file) => [
+    { file, code: 'import { runGame } from "@game/sim"; export const x = runGame;', fail: true },
+    { file, code: 'export const x = () => import("@game/sim");', fail: true },
+    { file, code: 'export const x = require("@game/sim");', fail: true },
+  ]),
+  { file: "packages/bots/test/probe.ts", code: 'import { createBot } from "../src"; export const x = createBot;', fail: false },
+  // Bot code decides from a view; it never runs decide, and has no clock or Math.random.
+  { file: "packages/bots/src/probe.ts", code: banned[0], fail: true },
+  { file: "packages/bots/src/probe.ts", code: 'import { legalActions } from "@game/engine"; export const x = legalActions;', fail: false },
+  { file: "packages/bots/src/probe.ts", code: 'import { contentPort } from "@game/content"; export const x = contentPort;', fail: true },
+  { file: "packages/bots/test/probe.ts", code: banned[0], fail: false },
+  { file: "packages/bots/test/probe.ts", code: 'import { contentPort } from "@game/content"; export const x = contentPort;', fail: false },
 ];
 
 let bad = 0;

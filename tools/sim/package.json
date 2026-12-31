@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Seeded game simulator: the Stage 2 invariant run",
+  "description": "Seeded game simulator: the Stage 2 invariant run and the Stage 3 balance runner",
   "exports": {
     ".": "./src/index.ts"
   },
@@ -11,12 +11,18 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run --passWithNoTests",
     "invariants": "tsx src/cli.ts",
-    "invariants:10k": "tsx src/shards.ts"
+    "invariants:10k": "tsx src/shards.ts",
+    "balance": "tsx src/balance.ts",
+    "balance:merge": "tsx src/merge.ts",
+    "drift": "tsx src/drift-cli.ts",
+    "tune": "tsx src/tune.ts",
+    "sensitivity": "tsx src/sensitivity.ts"
   },
   "dependencies": {
     "@game/engine": "workspace:*",
     "@game/bots": "workspace:*",
-    "@game/content": "workspace:*"
+    "@game/content": "workspace:*",
+    "@game/presentation": "workspace:*"
   },
   "devDependencies": {
     "@game/config": "workspace:*",

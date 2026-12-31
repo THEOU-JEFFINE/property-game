@@ -101,7 +101,8 @@ describe("RoomRuntime with the real engine: game rules on a fake clock", () => {
     w.sched.advance(70_000);
     expect(boardSel.findPlayer(stateOf(rt), debt.debtor)!.status).toBe("active");
     expect(debtOf(stateOf(rt))!.id).toBe(debt.id);
-    expect(eventsOf(conns[(debtor.seat + 1) % 3]!).some((e) => e.e === "PlayerBankrupt")).toBe(false);
+    // Only the away debtor must survive; a connected player may go bankrupt on a debt of their own.
+    expect(eventsOf(conns[(debtor.seat + 1) % 3]!).some((e) => e.e === "PlayerBankrupt" && e.player === debt.debtor)).toBe(false);
 
     player(rt, tokens[debtor.seat]!);
     const live = debtOf(stateOf(rt))!;

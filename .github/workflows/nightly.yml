@@ -4,6 +4,13 @@ name: Nightly
 # every invariant after every step (--every 1). Seeds 1-10000 in 10 matrix shards of 1,000;
 # each shard runs 4 processes of 250 seeds on the runner's 4 cores. Every pull request and push
 # still runs the 200-game slice (tools/sim/test, part of `pnpm test` in ci.yml).
+#
+# Stage 3 balance run (docs/stage3-design.md §9.5): the `nightly` spec (46 cells, 460k bot
+# games, about 30 CPU-hours) in 12 matrix shards of 4 processes, merged into one report. Fails
+# on the balance gate (party12 x 12 x table), on drift against tools/sim/baseline/nightly.json,
+# on a missing shard, on AFK removals or on any failed game. The seat-spread row is a known miss
+# and only warns until ADR 0005 open question 1 is decided. The baseline holds the six table
+# cells (the committed 10k-game report, same seeds), so the other cells are not drift-checked.
 on:
   schedule:
     - cron: "43 2 * * *"
@@ -47,12 +54,73 @@ jobs:
           path: invariants-shard-${{ matrix.shard }}.log
           retention-days: 14
 
+  balance:
+    name: balance shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Writes this shard's game records; exit 1 on any failed game.
+      - run: >-
+          pnpm --filter @game/sim balance --
+          --spec nightly --shards 12 --shard-index ${{ matrix.shard }} --parallel 4
+          --out shard-${{ matrix.shard }}.json
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: balance-shard-${{ matrix.shard }}
+          path: tools/sim/shard-${{ matrix.shard }}.json
+          retention-days: 7
+
+  balance-report:
+    needs: [balance]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: balance-shard-*
+          path: tools/sim/shards
+      # Fails on a missing shard, failed games, the balance gate (seat spread warns) or drift.
+      - run: >-
+          pnpm --filter @game/sim balance:merge -- --dir shards
+          --baseline baseline/nightly.json --subset-baseline
+          --out report.json --md report.md --summary
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: balance-report
+          path: |
+            tools/sim/report.json
+            tools/sim/report.md
+          retention-days: 30
+
   summary:
-    # One required-looking check that is red when any shard is red.
-    needs: [invariants]
+    # One required-looking check that is red when any job is red.
+    needs: [invariants, balance-report]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - run: |
           echo "invariant shards: ${{ needs.invariants.result }}"
+          echo "balance report: ${{ needs.balance-report.result }}"
           test "${{ needs.invariants.result }}" = "success"
+          test "${{ needs.balance-report.result }}" = "success"

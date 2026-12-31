@@ -1,0 +1,1072 @@
+{
+  "schema": 1,
+  "spec": "ci",
+  "fingerprint": {
+    "engineVersion": 2,
+    "rulesHash": {
+      "classic": "5d0106ce5e933154",
+      "mid": "cc993b96e059e1fe",
+      "party12": "66c30c1e5a346dad"
+    },
+    "boards": {
+      "classic40": 1,
+      "mid48": 1,
+      "party60": 2
+    },
+    "timingTableHash": "3fc112a56e470ede",
+    "timeModelHash": "7b54d5504e17d7ec",
+    "botsHash": "9059e12fe2835680"
+  },
+  "cells": [
+    {
+      "preset": "classic",
+      "players": 4,
+      "mix": "table",
+      "games": 300,
+      "finished": 299,
+      "stalemates": {
+        "total": 1,
+        "minutes": 0,
+        "rounds": 1,
+        "steps": 0
+      },
+      "stalemateRate": 0.0033,
+      "minutes": {
+        "n": 300,
+        "p10": 45.5,
+        "p25": 54.3,
+        "p50": 65.6,
+        "p75": 81.1,
+        "p90": 98.2,
+        "max": 360,
+        "mean": 70.7
+      },
+      "rounds": {
+        "n": 300,
+        "p10": 35,
+        "p25": 43,
+        "p50": 53,
+        "p75": 66.3,
+        "p90": 86.1,
+        "max": 301,
+        "mean": 59.3
+      },
+      "roundsWithin90": {
+        "n": 300,
+        "p10": 35,
+        "p25": 43,
+        "p50": 53,
+        "p75": 65,
+        "p90": 75,
+        "max": 107,
+        "mean": 54.7
+      },
+      "turnSec": {
+        "n": 300,
+        "p10": 19.2,
+        "p25": 20,
+        "p50": 21.1,
+        "p75": 22.2,
+        "p90": 23.1,
+        "max": 25.9,
+        "mean": 21.1
+      },
+      "turnBudgetTimeoutShare": 0.0002,
+      "turnCut": {
+        "share": 0.0004,
+        "by": {
+          "Build": 4,
+          "EndTurn": 13,
+          "ProposeTrade": 6
+        }
+      },
+      "firstSetRound": {
+        "n": 300,
+        "p10": 5,
+        "p25": 6,
+        "p50": 8,
+        "p75": 11,
+        "p90": 14,
+        "max": 35,
+        "mean": 8.9,
+        "never": 0
+      },
+      "bankruptcy": [
+        {
+          "k": 1,
+          "share": 1,
+          "minuteP50": 49.2,
+          "roundP50": 36
+        },
+        {
+          "k": 2,
+          "share": 1,
+          "minuteP50": 57.6,
+          "roundP50": 44
+        },
+        {
+          "k": 3,
+          "share": 0.9967,
+          "minuteP50": 65.5,
+          "roundP50": 53
+        }
+      ],
+      "activeShareAt": [
+        {
+          "minute": 15,
+          "share": 1,
+          "running": 1
+        },
+        {
+          "minute": 30,
+          "share": 0.9767,
+          "running": 0.99
+        },
+        {
+          "minute": 45,
+          "share": 0.8133,
+          "running": 0.91
+        },
+        {
+          "minute": 60,
+          "share": 0.4825,
+          "running": 0.6033
+        },
+        {
+          "minute": 75,
+          "share": 0.2358,
+          "running": 0.3333
+        },
+        {
+          "minute": 90,
+          "share": 0.1017,
+          "running": 0.1633
+        },
+        {
+          "minute": 105,
+          "share": 0.0392,
+          "running": 0.0633
+        },
+        {
+          "minute": 120,
+          "share": 0.0175,
+          "running": 0.0267
+        },
+        {
+          "minute": 135,
+          "share": 0.0125,
+          "running": 0.0167
+        },
+        {
+          "minute": 150,
+          "share": 0.0108,
+          "running": 0.0167
+        },
+        {
+          "minute": 165,
+          "share": 0.0067,
+          "running": 0.01
+        },
+        {
+          "minute": 180,
+          "share": 0.0058,
+          "running": 0.01
+        },
+        {
+          "minute": 195,
+          "share": 0.005,
+          "running": 0.01
+        },
+        {
+          "minute": 210,
+          "share": 0.0033,
+          "running": 0.0067
+        },
+        {
+          "minute": 225,
+          "share": 0.0017,
+          "running": 0.0033
+        },
+        {
+          "minute": 240,
+          "share": 0.0017,
+          "running": 0.0033
+        },
+        {
+          "minute": 255,
+          "share": 0.0017,
+          "running": 0.0033
+        },
+        {
+          "minute": 270,
+          "share": 0.0017,
+          "running": 0.0033
+        },
+        {
+          "minute": 285,
+          "share": 0.0017,
+          "running": 0.0033
+        },
+        {
+          "minute": 300,
+          "share": 0.0017,
+          "running": 0.0033
+        },
+        {
+          "minute": 315,
+          "share": 0.0017,
+          "running": 0.0033
+        },
+        {
+          "minute": 330,
+          "share": 0.0017,
+          "running": 0.0033
+        },
+        {
+          "minute": 345,
+          "share": 0.0017,
+          "running": 0.0033
+        },
+        {
+          "minute": 360,
+          "share": 0.0017,
+          "running": 0.0033
+        }
+      ],
+      "giniCash": [
+        {
+          "round": 5,
+          "p50": 0.19,
+          "n": 300
+        },
+        {
+          "round": 10,
+          "p50": 0.359,
+          "n": 300
+        },
+        {
+          "round": 20,
+          "p50": 0.393,
+          "n": 300
+        },
+        {
+          "round": 40,
+          "p50": 0.523,
+          "n": 246
+        }
+      ],
+      "giniNetWorth": [
+        {
+          "round": 5,
+          "p50": 0.037,
+          "n": 300
+        },
+        {
+          "round": 10,
+          "p50": 0.056,
+          "n": 300
+        },
+        {
+          "round": 20,
+          "p50": 0.102,
+          "n": 300
+        },
+        {
+          "round": 40,
+          "p50": 0.404,
+          "n": 246
+        }
+      ],
+      "seat": {
+        "winRate": [
+          0.2709,
+          0.2475,
+          0.2575,
+          0.2241
+        ],
+        "spreadPp": 4.7,
+        "noisePp": 5,
+        "spreadCi": [
+          2.3,
+          13.7
+        ],
+        "pSpreadUnder5": 0.247,
+        "thirdsPp": 4.7,
+        "thirdsCi": [
+          -3,
+          13
+        ]
+      },
+      "strategy": {
+        "conservative": {
+          "seats": 299,
+          "wins": 15,
+          "winRate": 0.0502
+        },
+        "greedy": {
+          "seats": 299,
+          "wins": 104,
+          "winRate": 0.3478
+        },
+        "setCompleter": {
+          "seats": 299,
+          "wins": 90,
+          "winRate": 0.301
+        },
+        "trader": {
+          "seats": 299,
+          "wins": 90,
+          "winRate": 0.301
+        }
+      },
+      "ops": {
+        "sent": 202274,
+        "rejected": 0,
+        "rejectRate": 0,
+        "rejectedBy": {},
+        "promptCaps": 53,
+        "autoActions": {
+          "EndTurn": 13,
+          "Liquidate": 47,
+          "Roll": 11
+        },
+        "afkStrikes": 67,
+        "afkRemovals": 0,
+        "offContract": 0,
+        "deadEnds": 0,
+        "failures": 0
+      }
+    },
+    {
+      "preset": "mid",
+      "players": 8,
+      "mix": "table",
+      "games": 300,
+      "finished": 296,
+      "stalemates": {
+        "total": 4,
+        "minutes": 1,
+        "rounds": 3,
+        "steps": 0
+      },
+      "stalemateRate": 0.0133,
+      "minutes": {
+        "n": 300,
+        "p10": 67.5,
+        "p25": 79.8,
+        "p50": 92.4,
+        "p75": 114.6,
+        "p90": 142.1,
+        "max": 360,
+        "mean": 102.6
+      },
+      "rounds": {
+        "n": 300,
+        "p10": 29.9,
+        "p25": 35,
+        "p50": 42,
+        "p75": 58,
+        "p90": 85.2,
+        "max": 301,
+        "mean": 52.9
+      },
+      "roundsWithin90": {
+        "n": 300,
+        "p10": 29.9,
+        "p25": 33,
+        "p50": 36,
+        "p75": 38,
+        "p90": 43,
+        "max": 66,
+        "mean": 36.1
+      },
+      "turnSec": {
+        "n": 300,
+        "p10": 19.6,
+        "p25": 20.3,
+        "p50": 21.1,
+        "p75": 22.1,
+        "p90": 22.9,
+        "max": 24.8,
+        "mean": 21.2
+      },
+      "turnBudgetTimeoutShare": 0.0017,
+      "turnCut": {
+        "share": 0.0062,
+        "by": {
+          "Build": 224,
+          "EndTurn": 148,
+          "ProposeTrade": 163,
+          "Unmortgage": 1
+        }
+      },
+      "firstSetRound": {
+        "n": 299,
+        "p10": 4,
+        "p25": 5,
+        "p50": 6,
+        "p75": 8,
+        "p90": 10,
+        "max": 19,
+        "mean": 6.6,
+        "never": 1
+      },
+      "bankruptcy": [
+        {
+          "k": 1,
+          "share": 0.9967,
+          "minuteP50": 59,
+          "roundP50": 22
+        },
+        {
+          "k": 2,
+          "share": 0.9967,
+          "minuteP50": 67.9,
+          "roundP50": 26
+        },
+        {
+          "k": 3,
+          "share": 0.9967,
+          "minuteP50": 73,
+          "roundP50": 28
+        },
+        {
+          "k": 4,
+          "share": 0.9967,
+          "minuteP50": 77.6,
+          "roundP50": 31
+        },
+        {
+          "k": 5,
+          "share": 0.9967,
+          "minuteP50": 80.6,
+          "roundP50": 33
+        },
+        {
+          "k": 6,
+          "share": 0.9967,
+          "minuteP50": 85.2,
+          "roundP50": 36
+        },
+        {
+          "k": 7,
+          "share": 0.9867,
+          "minuteP50": 92,
+          "roundP50": 42
+        }
+      ],
+      "activeShareAt": [
+        {
+          "minute": 15,
+          "share": 1,
+          "running": 1
+        },
+        {
+          "minute": 30,
+          "share": 0.9975,
+          "running": 1
+        },
+        {
+          "minute": 45,
+          "share": 0.9613,
+          "running": 1
+        },
+        {
+          "minute": 60,
+          "share": 0.8117,
+          "running": 0.9667
+        },
+        {
+          "minute": 75,
+          "share": 0.5658,
+          "running": 0.81
+        },
+        {
+          "minute": 90,
+          "share": 0.3288,
+          "running": 0.5367
+        },
+        {
+          "minute": 105,
+          "share": 0.1808,
+          "running": 0.36
+        },
+        {
+          "minute": 120,
+          "share": 0.0875,
+          "running": 0.1933
+        },
+        {
+          "minute": 135,
+          "share": 0.0567,
+          "running": 0.1367
+        },
+        {
+          "minute": 150,
+          "share": 0.0338,
+          "running": 0.0867
+        },
+        {
+          "minute": 165,
+          "share": 0.0204,
+          "running": 0.0533
+        },
+        {
+          "minute": 180,
+          "share": 0.015,
+          "running": 0.0367
+        },
+        {
+          "minute": 195,
+          "share": 0.01,
+          "running": 0.0233
+        },
+        {
+          "minute": 210,
+          "share": 0.0079,
+          "running": 0.02
+        },
+        {
+          "minute": 225,
+          "share": 0.0058,
+          "running": 0.0133
+        },
+        {
+          "minute": 240,
+          "share": 0.0058,
+          "running": 0.0133
+        },
+        {
+          "minute": 255,
+          "share": 0.0058,
+          "running": 0.0133
+        },
+        {
+          "minute": 270,
+          "share": 0.0058,
+          "running": 0.0133
+        },
+        {
+          "minute": 285,
+          "share": 0.0058,
+          "running": 0.0133
+        },
+        {
+          "minute": 300,
+          "share": 0.0058,
+          "running": 0.0133
+        },
+        {
+          "minute": 315,
+          "share": 0.0058,
+          "running": 0.0133
+        },
+        {
+          "minute": 330,
+          "share": 0.0058,
+          "running": 0.0133
+        },
+        {
+          "minute": 345,
+          "share": 0.0058,
+          "running": 0.0133
+        },
+        {
+          "minute": 360,
+          "share": 0.0058,
+          "running": 0.0133
+        }
+      ],
+      "giniCash": [
+        {
+          "round": 5,
+          "p50": 0.156,
+          "n": 300
+        },
+        {
+          "round": 10,
+          "p50": 0.294,
+          "n": 300
+        },
+        {
+          "round": 20,
+          "p50": 0.409,
+          "n": 300
+        },
+        {
+          "round": 40,
+          "p50": 0.792,
+          "n": 172
+        }
+      ],
+      "giniNetWorth": [
+        {
+          "round": 5,
+          "p50": 0.03,
+          "n": 300
+        },
+        {
+          "round": 10,
+          "p50": 0.066,
+          "n": 300
+        },
+        {
+          "round": 20,
+          "p50": 0.296,
+          "n": 300
+        },
+        {
+          "round": 40,
+          "p50": 0.768,
+          "n": 172
+        }
+      ],
+      "seat": {
+        "winRate": [
+          0.152,
+          0.1723,
+          0.1115,
+          0.1453,
+          0.1081,
+          0.0912,
+          0.1318,
+          0.0878
+        ],
+        "spreadPp": 8.4,
+        "noisePp": 3.8,
+        "spreadCi": [
+          6.4,
+          14.9
+        ],
+        "pSpreadUnder5": 0.003,
+        "thirdsPp": 5.2,
+        "thirdsCi": [
+          0.8,
+          9.3
+        ]
+      },
+      "strategy": {
+        "conservative": {
+          "seats": 592,
+          "wins": 4,
+          "winRate": 0.0068
+        },
+        "greedy": {
+          "seats": 592,
+          "wins": 71,
+          "winRate": 0.1199
+        },
+        "setCompleter": {
+          "seats": 592,
+          "wins": 75,
+          "winRate": 0.1267
+        },
+        "trader": {
+          "seats": 592,
+          "wins": 146,
+          "winRate": 0.2466
+        }
+      },
+      "ops": {
+        "sent": 303803,
+        "rejected": 0,
+        "rejectRate": 0,
+        "rejectedBy": {},
+        "promptCaps": 190,
+        "autoActions": {
+          "Decline": 31,
+          "EndTurn": 152,
+          "Liquidate": 161,
+          "ResolveMortgageTransfer": 1,
+          "Roll": 339
+        },
+        "afkStrikes": 425,
+        "afkRemovals": 0,
+        "offContract": 0,
+        "deadEnds": 0,
+        "failures": 0
+      }
+    },
+    {
+      "preset": "party12",
+      "players": 12,
+      "mix": "table",
+      "games": 400,
+      "finished": 398,
+      "stalemates": {
+        "total": 2,
+        "minutes": 0,
+        "rounds": 2,
+        "steps": 0
+      },
+      "stalemateRate": 0.005,
+      "minutes": {
+        "n": 400,
+        "p10": 69,
+        "p25": 80,
+        "p50": 93.4,
+        "p75": 108.7,
+        "p90": 128.1,
+        "max": 360,
+        "mean": 98.5
+      },
+      "rounds": {
+        "n": 400,
+        "p10": 20.9,
+        "p25": 25,
+        "p50": 31,
+        "p75": 39.3,
+        "p90": 61,
+        "max": 301,
+        "mean": 37.8
+      },
+      "roundsWithin90": {
+        "n": 400,
+        "p10": 20,
+        "p25": 23,
+        "p50": 24,
+        "p75": 27,
+        "p90": 32,
+        "max": 57,
+        "mean": 25.4
+      },
+      "turnSec": {
+        "n": 400,
+        "p10": 21.1,
+        "p25": 21.9,
+        "p50": 22.8,
+        "p75": 23.8,
+        "p90": 24.7,
+        "max": 26.4,
+        "mean": 22.9
+      },
+      "turnBudgetTimeoutShare": 0.0114,
+      "turnCut": {
+        "share": 0.0597,
+        "by": {
+          "Build": 3692,
+          "EndTurn": 1055,
+          "ProposeTrade": 1417,
+          "Unmortgage": 27
+        }
+      },
+      "firstSetRound": {
+        "n": 400,
+        "p10": 1,
+        "p25": 2,
+        "p50": 3,
+        "p75": 4,
+        "p90": 5,
+        "max": 14,
+        "mean": 3.5,
+        "never": 0
+      },
+      "bankruptcy": [
+        {
+          "k": 1,
+          "share": 1,
+          "minuteP50": 49.3,
+          "roundP50": 11
+        },
+        {
+          "k": 2,
+          "share": 1,
+          "minuteP50": 57,
+          "roundP50": 13
+        },
+        {
+          "k": 3,
+          "share": 1,
+          "minuteP50": 62.5,
+          "roundP50": 15
+        },
+        {
+          "k": 4,
+          "share": 1,
+          "minuteP50": 66.5,
+          "roundP50": 16
+        },
+        {
+          "k": 5,
+          "share": 1,
+          "minuteP50": 70.4,
+          "roundP50": 17
+        },
+        {
+          "k": 6,
+          "share": 1,
+          "minuteP50": 73.3,
+          "roundP50": 18
+        },
+        {
+          "k": 7,
+          "share": 1,
+          "minuteP50": 76.4,
+          "roundP50": 19
+        },
+        {
+          "k": 8,
+          "share": 1,
+          "minuteP50": 79,
+          "roundP50": 21
+        },
+        {
+          "k": 9,
+          "share": 1,
+          "minuteP50": 81.7,
+          "roundP50": 22
+        },
+        {
+          "k": 10,
+          "share": 1,
+          "minuteP50": 85.7,
+          "roundP50": 25
+        },
+        {
+          "k": 11,
+          "share": 0.995,
+          "minuteP50": 93.2,
+          "roundP50": 31
+        }
+      ],
+      "activeShareAt": [
+        {
+          "minute": 15,
+          "share": 0.9998,
+          "running": 1
+        },
+        {
+          "minute": 30,
+          "share": 0.9985,
+          "running": 1
+        },
+        {
+          "minute": 45,
+          "share": 0.9438,
+          "running": 1
+        },
+        {
+          "minute": 60,
+          "share": 0.7548,
+          "running": 0.9725
+        },
+        {
+          "minute": 75,
+          "share": 0.4777,
+          "running": 0.8325
+        },
+        {
+          "minute": 90,
+          "share": 0.24,
+          "running": 0.5675
+        },
+        {
+          "minute": 105,
+          "share": 0.1027,
+          "running": 0.29
+        },
+        {
+          "minute": 120,
+          "share": 0.0444,
+          "running": 0.1475
+        },
+        {
+          "minute": 135,
+          "share": 0.0196,
+          "running": 0.0675
+        },
+        {
+          "minute": 150,
+          "share": 0.0121,
+          "running": 0.04
+        },
+        {
+          "minute": 165,
+          "share": 0.0092,
+          "running": 0.0325
+        },
+        {
+          "minute": 180,
+          "share": 0.0065,
+          "running": 0.0225
+        },
+        {
+          "minute": 195,
+          "share": 0.005,
+          "running": 0.02
+        },
+        {
+          "minute": 210,
+          "share": 0.0042,
+          "running": 0.0175
+        },
+        {
+          "minute": 225,
+          "share": 0.0027,
+          "running": 0.01
+        },
+        {
+          "minute": 240,
+          "share": 0.0017,
+          "running": 0.01
+        },
+        {
+          "minute": 255,
+          "share": 0.0013,
+          "running": 0.0075
+        },
+        {
+          "minute": 270,
+          "share": 0.0008,
+          "running": 0.005
+        },
+        {
+          "minute": 285,
+          "share": 0.0008,
+          "running": 0.005
+        },
+        {
+          "minute": 300,
+          "share": 0.0008,
+          "running": 0.005
+        },
+        {
+          "minute": 315,
+          "share": 0.0008,
+          "running": 0.005
+        },
+        {
+          "minute": 330,
+          "share": 0.0008,
+          "running": 0.005
+        },
+        {
+          "minute": 345,
+          "share": 0.0008,
+          "running": 0.005
+        },
+        {
+          "minute": 360,
+          "share": 0.0008,
+          "running": 0.005
+        }
+      ],
+      "giniCash": [
+        {
+          "round": 5,
+          "p50": 0.238,
+          "n": 400
+        },
+        {
+          "round": 10,
+          "p50": 0.343,
+          "n": 400
+        },
+        {
+          "round": 20,
+          "p50": 0.784,
+          "n": 372
+        },
+        {
+          "round": 40,
+          "p50": 0.891,
+          "n": 100
+        }
+      ],
+      "giniNetWorth": [
+        {
+          "round": 5,
+          "p50": 0.043,
+          "n": 400
+        },
+        {
+          "round": 10,
+          "p50": 0.217,
+          "n": 400
+        },
+        {
+          "round": 20,
+          "p50": 0.778,
+          "n": 372
+        },
+        {
+          "round": 40,
+          "p50": 0.867,
+          "n": 100
+        }
+      ],
+      "seat": {
+        "winRate": [
+          0.103,
+          0.1106,
+          0.093,
+          0.0955,
+          0.0729,
+          0.0603,
+          0.0829,
+          0.1206,
+          0.0628,
+          0.0854,
+          0.0603,
+          0.0528
+        ],
+        "spreadPp": 6.8,
+        "noisePp": 2.8,
+        "spreadCi": [
+          5.5,
+          11.3
+        ],
+        "pSpreadUnder5": 0.006,
+        "thirdsPp": 3.5,
+        "thirdsCi": [
+          1.6,
+          5.5
+        ]
+      },
+      "strategy": {
+        "conservative": {
+          "seats": 1194,
+          "wins": 5,
+          "winRate": 0.0042
+        },
+        "greedy": {
+          "seats": 1194,
+          "wins": 87,
+          "winRate": 0.0729
+        },
+        "setCompleter": {
+          "seats": 1194,
+          "wins": 121,
+          "winRate": 0.1013
+        },
+        "trader": {
+          "seats": 1194,
+          "wins": 185,
+          "winRate": 0.1549
+        }
+      },
+      "ops": {
+        "sent": 417657,
+        "rejected": 0,
+        "rejectRate": 0,
+        "rejectedBy": {},
+        "promptCaps": 335,
+        "autoActions": {
+          "ChooseShuttle": 33,
+          "Decline": 88,
+          "EndTurn": 1181,
+          "Liquidate": 304,
+          "ResolveMortgageTransfer": 8,
+          "Roll": 1758
+        },
+        "afkStrikes": 1405,
+        "afkRemovals": 0,
+        "offContract": 0,
+        "deadEnds": 0,
+        "failures": 0
+      }
+    }
+  ],
+  "gate": [],
+  "drift": null
+}

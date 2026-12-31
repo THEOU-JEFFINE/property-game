@@ -1,4 +1,5 @@
-// Rules presets (plan §5.4). Every number is provisional; Stage 3 tunes them.
+// Rules presets (plan §5.4). PROVISIONAL: Stage 3 tuned them against bots and a modelled
+// human pace (docs/balance/stage3-report.md, ADR 0005). Re-run the gate after Stage 4 telemetry.
 import type { BoardDef, HouseRules, RulesChoice, RulesOverrides, TimerRules } from "@game/engine";
 import { HouseRules as HouseRulesSchema } from "@game/protocol";
 
@@ -51,8 +52,7 @@ const STRICT: TimerRules = {
 
 export const PRESETS: readonly PresetDef[] = [
   { id: "classic", label: "Classic (2-6)", players: [2, 6], board: "classic40", cashMultiplier: 1, timers: RELAXED, boostDie: false, bankBankruptcy: "auctionAll" },
-  // The 48-space board arrives in Stage 3; until then 7-9 players use classic40 with more cash and stock.
-  { id: "mid", label: "Mid table (7-9)", players: [7, 9], board: "classic40", cashMultiplier: 1.2, stock: { small: 40, large: 15 }, timers: DEFAULT, boostDie: false, bankBankruptcy: "auctionAll" },
+  { id: "mid", label: "Mid table (7-9)", players: [7, 9], board: "mid48", cashMultiplier: 1, timers: DEFAULT, boostDie: false, bankBankruptcy: "auctionAll" },
   { id: "party12", label: "Party 12 (10-12)", players: [10, 12], board: "party60", cashMultiplier: 1, timers: STRICT, boostDie: true, bankBankruptcy: "returnUnowned" },
 ];
 

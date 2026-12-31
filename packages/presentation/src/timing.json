@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "capMs": 4000,
+  "events": {
+    "DiceRolled": { "ms": 1200, "rentMs": 800 },
+    "TokenMoved": { "perStepMs": 150, "maxMs": 2000, "jumpMs": 600 },
+    "CardDrawn": { "ms": 1500 },
+    "MoneyTransferred": { "ms": 300 },
+    "SalaryPaid": { "ms": 300 },
+    "BuildingChanged": { "ms": 300 },
+    "PropertyBought": { "ms": 300 },
+    "SentToCell": { "ms": 600 }
+  }
+}

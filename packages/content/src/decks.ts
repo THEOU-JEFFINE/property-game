@@ -59,3 +59,8 @@ export const party60Decks: BoardDef["decks"] = {
   deckA: mk("deckA", "a", deckA({ rest: 30, mid: 41, late: 52, transit: 28 })),
   deckB: mk("deckB", "b", deckB()),
 };
+
+export const mid48Decks: BoardDef["decks"] = {
+  deckA: mk("deckA", "a", deckA({ rest: 24, mid: 30, late: 42, transit: 17 })),
+  deckB: mk("deckB", "b", deckB()),
+};

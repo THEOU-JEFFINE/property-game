@@ -1,5 +1,6 @@
 // Import boundaries from docs/INFRASTRUCTURE_PLAN.md §4, enforced with ESLint's
 // built-in no-restricted-imports (works across pnpm workspace links without a resolver).
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import js from "@eslint/js";
 import globals from "globals";
 import tseslint from "typescript-eslint";
@@ -24,11 +25,19 @@ const allowed = {
     "@game/presentation", "@game/board-contract", "@game/board-2d", "@game/board-3d",
   ],
   "apps/storybook": ["@game/ui", "@game/board-2d", "@game/board-3d", "@game/presentation", "@game/board-contract", "@game/engine", "@game/content"],
-  "tools/sim": ["@game/engine", "@game/bots", "@game/content"],
+  "tools/sim": ["@game/engine", "@game/bots", "@game/content", "@game/presentation"],
   "tools/replay-check": ["@game/engine", "@game/content", "@game/db"],
   "tools/chaos-proxy": [],
 };
-const all = [...new Set([...Object.values(allowed).flat(), "@game/server", "@game/web", "@game/testkit", "@game/db", "@game/ui", "@game/bots"])];
+// Every workspace package name, read from apps/, packages/ and tools/, so a new package (or
+// @game/sim, which runs the bots) is banned everywhere until a folder lists it.
+const workspaceNames = ["apps", "packages", "tools"].flatMap((root) =>
+  readdirSync(root, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && existsSync(`${root}/${d.name}/package.json`))
+    .map((d) => JSON.parse(readFileSync(`${root}/${d.name}/package.json`, "utf8")).name)
+    .filter((n) => typeof n === "string" && n.startsWith("@game/")),
+);
+const all = [...new Set([...Object.values(allowed).flat(), ...workspaceNames, "@game/server", "@game/web", "@game/testkit", "@game/db", "@game/ui", "@game/bots", "@game/sim"])];
 const threeLibs = ["three", "three/*", "@react-three/*", "@dimforge/*"];
 
 // Plan §5.1: decide runs only on the server, in the engine's own tests and tools, and in
@@ -70,7 +79,18 @@ const noDynamicEngine = (dir) => [
   // A computed specifier could name the engine without the checks above seeing it.
   { selector: "ImportExpression[source.type!='Literal']", message: `${decideMsg(dir)} Dynamic import() needs a string literal here.` },
   { selector: "CallExpression[callee.name='require'][arguments.0.type!='Literal']", message: `${decideMsg(dir)} require() needs a string literal here.` },
+  ...noDynamicBotsSel,
 ];
+
+// D2: no dynamic route to the bots either, from any package but tools/sim and the bots' tests.
+// @game/sim runs the bots (runGame, createBot), so it counts as the bots too.
+const botsMsg = "Bots (and @game/sim, which runs them) are for tools/sim and the bots' own tests only (product decision D2).";
+const noDynamicBotsSel = [
+  { selector: "ImportExpression[source.value=/^@game.(bots|sim)/]", message: botsMsg },
+  { selector: "CallExpression[callee.name='require'][arguments.0.value=/^@game.(bots|sim)/]", message: botsMsg },
+];
+const botsFree = new Set(Object.keys(allowed).filter((d) => d !== "tools/sim" && d !== "packages/bots"));
+const syntaxRule = (dir) => (noDecide.has(dir) ? noDynamicEngine(dir) : botsFree.has(dir) ? ["error", ...noDynamicBotsSel] : null);
 
 // The one explicit allowance on the client side: LocalTransport (hot-seat) runs decide in
 // packages/sync-client/src/local.ts. The web app reaches it only through LocalTransport.
@@ -87,13 +107,23 @@ const boundaryConfigs = [
     languageOptions: { parserOptions: { ecmaFeatures: { jsx: true } } },
     rules: {
       "no-restricted-imports": boundaryRule(dir, ok),
-      ...(noDecide.has(dir) ? { "no-restricted-syntax": noDynamicEngine(dir) } : {}),
+      ...(syntaxRule(dir) ? { "no-restricted-syntax": syntaxRule(dir) } : {}),
     },
   })),
   ...Object.entries(decideAllowed).map(([dir, files]) => ({
     files,
-    rules: { "no-restricted-imports": boundaryRule(dir, allowed[dir], true), "no-restricted-syntax": "off" },
+    rules: { "no-restricted-imports": boundaryRule(dir, allowed[dir], true), "no-restricted-syntax": ["error", ...noDynamicBotsSel] },
   })),
+  // Bots decide from a view and legalActions; they never run decide themselves (stage3-design §2).
+  // Their tests may run decide and use real boards from content.
+  {
+    files: ["packages/bots/src/**/*.ts"],
+    rules: { "no-restricted-imports": boundaryRule("packages/bots", allowed["packages/bots"], false), "no-restricted-syntax": noDynamicEngine("packages/bots") },
+  },
+  {
+    files: ["packages/bots/test/**/*.ts"],
+    rules: { "no-restricted-imports": boundaryRule("packages/bots", [...allowed["packages/bots"], "@game/content"], true) },
+  },
 ];
 
 export default tseslint.config(
@@ -130,17 +160,24 @@ export default tseslint.config(
   },
   {
     // Server integration tests drive the real browser transport against the real server.
+    // Bots never play a seat (product decision D2), so not even server tests use them.
     files: ["apps/server/test/**/*.ts"],
     rules: {
       "no-restricted-imports": [
         "error",
-        { patterns: [{ group: ["@game/*/*"], message: "Import a workspace package by its name, not a deep path." }] },
+        {
+          paths: [
+            { name: "@game/bots", message: botsMsg },
+            { name: "@game/sim", message: botsMsg },
+          ],
+          patterns: [{ group: ["@game/*/*"], message: "Import a workspace package by its name, not a deep path." }],
+        },
       ],
     },
   },
   {
-    // The engine must be deterministic and environment-free (plan §4).
-    files: ["packages/engine/src/**/*.ts"],
+    // The engine and the bots must be deterministic and environment-free (plan §4, stage3-design §2).
+    files: ["packages/engine/src/**/*.ts", "packages/bots/src/**/*.ts"],
     languageOptions: { globals: {} },
     rules: {
       "no-restricted-globals": ["error", "Date", "performance", "crypto", "process", "window", "document", "setTimeout", "setInterval", "fetch"],

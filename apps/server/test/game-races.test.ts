@@ -296,7 +296,9 @@ describe("network: game races", () => {
 
     warp!.advance(70_000);
     await sleep(300);
-    expect(journalEvents(t).some((e) => e.e === "PlayerBankrupt")).toBe(false);
+    // Only the away debtor must survive: with no cash a connected player can open a debt of
+    // their own and go bankrupt legitimately when it times out.
+    expect(journalEvents(t).some((e) => e.e === "PlayerBankrupt" && e.player === debt.debtor)).toBe(false);
     expect(serverState(t).players.find((p) => p.id === debt.debtor)!.status).toBe("active");
 
     const back = await reconnect(t, debtor);
