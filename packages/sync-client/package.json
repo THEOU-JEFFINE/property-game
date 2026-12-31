@@ -9,6 +9,6 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run --passWithNoTests"
   },
-  "dependencies": {"@game/protocol":"workspace:*","@game/engine":"workspace:*","@colyseus/sdk":"0.18.10"},
+  "dependencies": {"@game/protocol":"workspace:*","@game/engine":"workspace:*","@colyseus/sdk":"0.18.11"},
   "devDependencies": { "@game/config": "workspace:*" }
 }

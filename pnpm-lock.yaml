@@ -39,11 +39,11 @@ importers:
   apps/server:
     dependencies:
       '@colyseus/core':
-        specifier: 0.18.30
-        version: 0.18.30(@colyseus/better-call@1.3.4(zod@4.6.7))(@colyseus/schema@5.0.53(typescript@6.0.3))(@colyseus/ws-transport@0.18.5)(express@5.3.0(supports-color@7.2.0))(supports-color@7.2.0)(zod@4.6.7)
+        specifier: 0.18.31
+        version: 0.18.31(@colyseus/better-call@1.3.5(zod@4.6.7))(@colyseus/schema@5.0.53(typescript@6.0.3))(@colyseus/ws-transport@0.18.5)(express@5.3.0(supports-color@7.2.0))(supports-color@7.2.0)(zod@4.6.7)
       '@colyseus/ws-transport':
         specifier: 0.18.5
-        version: 0.18.5(@colyseus/core@0.18.30)(express@5.3.0(supports-color@7.2.0))
+        version: 0.18.5(@colyseus/core@0.18.31)(express@5.3.0(supports-color@7.2.0))
       '@game/content':
         specifier: workspace:*
         version: link:../../packages/content
@@ -73,8 +73,8 @@ importers:
         version: 10.4.0
     devDependencies:
       '@colyseus/sdk':
-        specifier: 0.18.10
-        version: 0.18.10(@colyseus/core@0.18.30)(typescript@6.0.3)(zod@4.6.7)
+        specifier: 0.18.11
+        version: 0.18.11(@colyseus/core@0.18.31)(typescript@6.0.3)(zod@4.6.7)
       '@game/config':
         specifier: workspace:*
         version: link:../../packages/config
@@ -273,8 +273,8 @@ importers:
   packages/sync-client:
     dependencies:
       '@colyseus/sdk':
-        specifier: 0.18.10
-        version: 0.18.10(@colyseus/core@0.18.30)(typescript@6.0.3)(zod@4.6.7)
+        specifier: 0.18.11
+        version: 0.18.11(@colyseus/core@0.18.31)(typescript@6.0.3)(zod@4.6.7)
       '@game/engine':
         specifier: workspace:*
         version: link:../engine
@@ -289,8 +289,8 @@ importers:
   packages/testkit:
     dependencies:
       '@colyseus/sdk':
-        specifier: 0.18.10
-        version: 0.18.10(@colyseus/core@0.18.30)(typescript@6.0.3)(zod@4.6.7)
+        specifier: 0.18.11
+        version: 0.18.11(@colyseus/core@0.18.31)(typescript@6.0.3)(zod@4.6.7)
       '@game/engine':
         specifier: workspace:*
         version: link:../engine
@@ -387,8 +387,8 @@ packages:
   '@cacheable/utils@2.5.2':
     resolution: {integrity: sha512-tg+/fHidqcD3cDa1n3CzrGjCVL9UzxP4UORvMgNtR1qSa3k95v8qkD3JfigHJwkoyec3ewI4pDlSIvWbs709pQ==}
 
-  '@colyseus/better-call@1.3.4':
-    resolution: {integrity: sha512-tDacIeqTwjn28F4pyDVQRLSrdKwRl63ocYUNxyaVTQSSUUUF6WnPfAB/98frrMt0GfSxwCOM/wnqv3DHapijIw==}
+  '@colyseus/better-call@1.3.5':
+    resolution: {integrity: sha512-SlPZMxjYCJkwvVa3FoUU+fYYgr0J2OOgAFTJhsrZOAeCWsxKqCWzhZBlvjHmxLLSX6QR953aZG7EzJj3hG158Q==}
     peerDependencies:
       zod: ^4.0.0
     peerDependenciesMeta:
@@ -398,12 +398,12 @@ packages:
   '@colyseus/clock@2.0.3':
     resolution: {integrity: sha512-kziqG0dcGsvSfcerHLZTY1V2PmGnZAdG5DM0T5BKQDAiYBXYoMqfzA1Wxfe3KSnyeZuP99isffkUQLEwpFYF7A==}
 
-  '@colyseus/core@0.18.30':
-    resolution: {integrity: sha512-pIbhbiQYq8eOp6FAab8eXTZDEfMA6L9pq/3vpeCHxaOdfc+voS07TK3FcsN6u+aP5p55hG6yY+wMwPdgOfRz9w==}
+  '@colyseus/core@0.18.31':
+    resolution: {integrity: sha512-5voom5t7y/uEo+W0DfyuGW8SwBlbA0EBxHwYAoPoWntANlUEcuCnpOmUkb03jiQfDJQCwJQyU0lXYlTH9iZOXw==}
     engines: {node: '>= 22.x'}
     peerDependencies:
       '@colyseus/auth': 0.18.x
-      '@colyseus/better-call': ^1.3.4
+      '@colyseus/better-call': ^1.3.5
       '@colyseus/schema': ^5.0.8
       '@colyseus/ws-transport': 0.18.x
       '@pm2/io': ^6.1.0
@@ -434,8 +434,8 @@ packages:
       typescript:
         optional: true
 
-  '@colyseus/sdk@0.18.10':
-    resolution: {integrity: sha512-9pjLukU2tqKRqcHSijrK/n3VJdeCnm1W/pNGWgc8HSecJkjnv+YKqf6dpYRkF2PPmv0sltxmGfXpIM2viJafvg==}
+  '@colyseus/sdk@0.18.11':
+    resolution: {integrity: sha512-F6wB+HDH9NqHJmKNVQLcikOTBFd+5usXOO3C8UUoN/RcTBaET8p83lPIyz5DpYdP3AQj3MBDoKN2bMfpfCF6NA==}
     engines: {node: '>= 12.x'}
     peerDependencies:
       '@colyseus/better-call': '*'
@@ -2940,7 +2940,7 @@ snapshots:
       hashery: 3.0.6
       keyv: 5.6.0
 
-  '@colyseus/better-call@1.3.4(zod@4.6.7)':
+  '@colyseus/better-call@1.3.5(zod@4.6.7)':
     dependencies:
       '@better-auth/utils': 0.5.3
       '@better-fetch/fetch': 1.3.3
@@ -2951,9 +2951,9 @@ snapshots:
 
   '@colyseus/clock@2.0.3': {}
 
-  '@colyseus/core@0.18.30(@colyseus/better-call@1.3.4(zod@4.6.7))(@colyseus/schema@5.0.53(typescript@6.0.3))(@colyseus/ws-transport@0.18.5)(express@5.3.0(supports-color@7.2.0))(supports-color@7.2.0)(zod@4.6.7)':
+  '@colyseus/core@0.18.31(@colyseus/better-call@1.3.5(zod@4.6.7))(@colyseus/schema@5.0.53(typescript@6.0.3))(@colyseus/ws-transport@0.18.5)(express@5.3.0(supports-color@7.2.0))(supports-color@7.2.0)(zod@4.6.7)':
     dependencies:
-      '@colyseus/better-call': 1.3.4(zod@4.6.7)
+      '@colyseus/better-call': 1.3.5(zod@4.6.7)
       '@colyseus/greeting-banner': 4.0.3
       '@colyseus/schema': 5.0.53(typescript@6.0.3)
       '@colyseus/shared-types': 0.18.3
@@ -2963,7 +2963,7 @@ snapshots:
       msgpackr: 2.1.4
       nanoid: 3.3.20
     optionalDependencies:
-      '@colyseus/ws-transport': 0.18.5(@colyseus/core@0.18.30)(express@5.3.0(supports-color@7.2.0))
+      '@colyseus/ws-transport': 0.18.5(@colyseus/core@0.18.31)(express@5.3.0(supports-color@7.2.0))
       express: 5.3.0(supports-color@7.2.0)
       zod: 4.6.7
     transitivePeerDependencies:
@@ -2975,16 +2975,16 @@ snapshots:
     optionalDependencies:
       typescript: 6.0.3
 
-  '@colyseus/sdk@0.18.10(@colyseus/core@0.18.30)(typescript@6.0.3)(zod@4.6.7)':
+  '@colyseus/sdk@0.18.11(@colyseus/core@0.18.31)(typescript@6.0.3)(zod@4.6.7)':
     dependencies:
-      '@colyseus/better-call': 1.3.4(zod@4.6.7)
+      '@colyseus/better-call': 1.3.5(zod@4.6.7)
       '@colyseus/schema': 5.0.53(typescript@6.0.3)
       '@colyseus/shared-types': 0.18.3
       msgpackr: 2.1.4
       tslib: 2.9.1
       ws: 8.23.4
     optionalDependencies:
-      '@colyseus/core': 0.18.30(@colyseus/better-call@1.3.4(zod@4.6.7))(@colyseus/schema@5.0.53(typescript@6.0.3))(@colyseus/ws-transport@0.18.5)(express@5.3.0(supports-color@7.2.0))(supports-color@7.2.0)(zod@4.6.7)
+      '@colyseus/core': 0.18.31(@colyseus/better-call@1.3.5(zod@4.6.7))(@colyseus/schema@5.0.53(typescript@6.0.3))(@colyseus/ws-transport@0.18.5)(express@5.3.0(supports-color@7.2.0))(supports-color@7.2.0)(zod@4.6.7)
     transitivePeerDependencies:
       - bufferutil
       - typescript
@@ -2999,9 +2999,9 @@ snapshots:
     dependencies:
       '@colyseus/clock': 2.0.3
 
-  '@colyseus/ws-transport@0.18.5(@colyseus/core@0.18.30)(express@5.3.0(supports-color@7.2.0))':
+  '@colyseus/ws-transport@0.18.5(@colyseus/core@0.18.31)(express@5.3.0(supports-color@7.2.0))':
     dependencies:
-      '@colyseus/core': 0.18.30(@colyseus/better-call@1.3.4(zod@4.6.7))(@colyseus/schema@5.0.53(typescript@6.0.3))(@colyseus/ws-transport@0.18.5)(express@5.3.0(supports-color@7.2.0))(supports-color@7.2.0)(zod@4.6.7)
+      '@colyseus/core': 0.18.31(@colyseus/better-call@1.3.5(zod@4.6.7))(@colyseus/schema@5.0.53(typescript@6.0.3))(@colyseus/ws-transport@0.18.5)(express@5.3.0(supports-color@7.2.0))(supports-color@7.2.0)(zod@4.6.7)
       '@types/ws': 8.18.2
       express: 5.3.0(supports-color@7.2.0)
       ws: 8.23.4
